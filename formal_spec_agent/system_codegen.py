@@ -271,37 +271,85 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         f'int {pfx}_shutdown({pfx}_system_t *sys, int64_t now_ms);',
         f'int {pfx}_tick({pfx}_system_t *sys, int64_t now_ms);',
         f'int64_t {pfx}_next_due_ms(const {pfx}_system_t *sys);',
+        f'int {pfx}_run_ep({pfx}_system_t *sys, int64_t now_ms, int hook_kind, int mod_id, int slot, int event, const fsa_val_t *args, int nargs);',
+        '',
+        f'static inline uint16_t {pfx}_copy_bytes(const uint8_t *src, uint16_t len, uint8_t *dst, uint16_t cap) {{',
+        '    uint16_t n = len < cap ? len : cap;',
+        '    if (dst && n > 0U) memcpy(dst, src, n);',
+        '    return n;',
+        '}',
         '',
     ])
 
+    def _mod_enum_h(mid):
+        return f'{PFX}_MOD_{_sanitize_ident(mid, upper=True)}'
+
     for mid in mod_order:
         mp = modules[mid]
-        h.append(f'int {pfx}_alloc_{mid}({pfx}_system_t *sys);')
-        h.append(f'int {pfx}_get_{mid}_state(const {pfx}_system_t *sys, int slot);')
-        h.append(f'int64_t {pfx}_get_{mid}_var_int(const {pfx}_system_t *sys, int slot, int var_idx);')
+        h.append(f'static inline int {pfx}_alloc_{mid}({pfx}_system_t *sys) {{')
+        if mp['free_state'] is not None:
+            fst = _state_enum_sym(mp, mp['free_state'])
+            h.append('    if (!sys) return -1;')
+            h.append(f'    for (int i = 0; i < {mp["capacity"]}; i++) {{')
+            h.append(f'        if (sys->m_{mid}[i].state == {fst}) return i;')
+            h.append('    }')
+            h.append('    return -1;')
+        else:
+            h.append('    (void)sys; return 0;')
+        h.append('}')
+        h.append(f'static inline int {pfx}_get_{mid}_state(const {pfx}_system_t *sys, int slot) {{')
+        h.append(f'    if (!sys || slot < 0 || slot >= {mp["capacity"]}) return -1;')
+        h.append(f'    return sys->m_{mid}[slot].state;')
+        h.append('}')
+        h.append(f'static inline int64_t {pfx}_get_{mid}_var_int(const {pfx}_system_t *sys, int slot, int var_idx) {{')
+        h.append(f'    if (!sys || slot < 0 || slot >= {mp["capacity"]} || var_idx < 0 || var_idx >= {mp["prefix"].upper()}_NUM_SCALAR_VARS) return 0;')
+        h.append(f'    return sys->m_{mid}[slot].v[var_idx];')
+        h.append('}')
         if mp['byte_vars']:
-            h.append(f'uint16_t {pfx}_get_{mid}_var_bytes(const {pfx}_system_t *sys, int slot, int bvar_idx, uint8_t *dst, uint16_t cap);')
+            h.append(f'static inline uint16_t {pfx}_get_{mid}_var_bytes(const {pfx}_system_t *sys, int slot, int bvar_idx, uint8_t *dst, uint16_t cap) {{')
+            h.append(f'    if (!sys || slot < 0 || slot >= {mp["capacity"]} || bvar_idx < 0 || bvar_idx >= {mp["prefix"].upper()}_NUM_BYTE_VARS) return 0U;')
+            h.append(f'    return {pfx}_copy_bytes(sys->m_{mid}[slot].bdata[bvar_idx], sys->m_{mid}[slot].blen[bvar_idx], dst, cap);')
+            h.append('}')
 
     h.append('')
     for ep in entrypoints:
         ep_name = ep['name']
+        tmid = ep['target']
+        tmod = modules[tmid]
+        tmod_enum = _mod_enum_h(tmid)
+        ev_sym = _ev_enum_sym(tmod, ep['event'])
+        slot_mode = ep.get('slot_mode', 'singleton')
         params = [f'{pfx}_system_t *sys', 'int64_t now_ms']
-        if ep.get('slot_mode', 'singleton') == 'slot_arg':
+        if slot_mode == 'slot_arg':
             params.append('int slot')
+        arg_vals = []
         for prm in ep.get('params', []):
             pt = prm['type']
             pn = prm['name']
             if pt == 'bytes':
                 params.extend([f'const uint8_t *{pn}_ptr', f'uint16_t {pn}_len'])
+                arg_vals.append(f'fsa_val_bytes({pn}_ptr, {pn}_len)')
             elif pt == 'bool':
                 params.append(f'int {pn}')
+                arg_vals.append(f'fsa_val_bool({pn})')
             elif pt == 'seq32':
                 params.append(f'uint32_t {pn}')
+                arg_vals.append(f'fsa_val_seq32({pn})')
             elif pt == 'string':
                 params.append(f'int64_t {pn}')
+                arg_vals.append(f'fsa_val_str_id({pn})')
             else:
                 params.append(f'int64_t {pn}')
-        h.append(f'int {pfx}_{ep_name}({", ".join(params)});')
+                arg_vals.append(f'fsa_val_int({pn})')
+        slot_expr = 'slot' if slot_mode == 'slot_arg' else '0'
+        hkind = 1 if ep.get('is_rx') else (2 if ep.get('is_api') else 0)
+        h.append(f'static inline int {pfx}_{ep_name}({", ".join(params)}) {{')
+        if arg_vals:
+            h.append(f'    fsa_val_t args[{len(arg_vals)}] = {{ {", ".join(arg_vals)} }};')
+            h.append(f'    return {pfx}_run_ep(sys, now_ms, {hkind}, {tmod_enum}, {slot_expr}, {ev_sym}, args, {len(arg_vals)});')
+        else:
+            h.append(f'    return {pfx}_run_ep(sys, now_ms, {hkind}, {tmod_enum}, {slot_expr}, {ev_sym}, NULL, 0);')
+        h.append('}')
     h.extend(['', f'#endif /* {PFX}_SYSTEM_H */', ''])
 
     # Build C source
@@ -377,6 +425,11 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
 
     # Unified step dispatcher over referenced modules using shared arena + shared saved union
     c.extend([
+        f'static int {pfx}_bytes_match(const uint8_t *a, uint16_t alen, fsa_slice_t b, int wild) {{',
+        '    if (wild && alen == 0U) return 1;',
+        '    return alen == b.len && (alen == 0U || memcmp(a, b.ptr, alen) == 0);',
+        '}',
+        '',
         f'static int {pfx}_step_mod({pfx}_system_t *sys, int mod_id, int slot, int64_t now_ms, int event, '
         f'const fsa_val_t *args, int nargs) {{',
         '    if (!sys || slot < 0) return -FSA_ERR_INVALID_ARG;',
@@ -417,6 +470,17 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
                 raise ValueError(f'Unsupported when_field_eq: {w}')
         c.append(f'{indent}if (!({" && ".join(conds)})) {fail_stmt}')
 
+    def _is_fields_prefix(args_spec, src_mod, src_msg):
+        if not args_spec:
+            return False
+        for idx, a in enumerate(args_spec):
+            if not (isinstance(a, dict) and 'field' in a):
+                return False
+            fidx, _ = _field_idx(src_mod, src_msg, a['field'])
+            if fidx != idx:
+                return False
+        return True
+
     attempt_counter = [0]
 
     def emit_match_loop(step_cfg, src_mod, src_msg, mode, matched_flag_var, indent='            '):
@@ -445,12 +509,7 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
             fidx, _ = _field_idx(src_mod, src_msg, mv['from_field'])
             wild = bool(mv.get('wildcard_empty_or_zero', False))
             if vkind == 'bytes':
-                eq_b = (f'(cand->blen[{vidx}] == it->fields[{fidx}].bytes.len && '
-                        f'(cand->blen[{vidx}] == 0U || memcmp(cand->bdata[{vidx}], it->fields[{fidx}].bytes.ptr, cand->blen[{vidx}]) == 0))')
-                if wild:
-                    c.append(f'{indent}        if (!(cand->blen[{vidx}] == 0U || {eq_b})) continue;')
-                else:
-                    c.append(f'{indent}        if (!{eq_b}) continue;')
+                c.append(f'{indent}        if (!{pfx}_bytes_match(cand->bdata[{vidx}], cand->blen[{vidx}], it->fields[{fidx}].bytes, {1 if wild else 0})) continue;')
             else:
                 if wild:
                     c.append(f'{indent}        if (!(cand->v[{vidx}] == 0 || cand->v[{vidx}] == it->fields[{fidx}].i64)) continue;')
@@ -462,17 +521,7 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         if mode == 'upsert':
             if tmod['free_state'] is None:
                 raise ValueError(f'upsert requires free_state on {tmid}')
-            fst = _state_enum_sym(tmod, tmod['free_state'])
-            c.append(f'{indent}    if (target_slot < 0) {{')
-            c.append(f'{indent}        for (int i = 0; i < {tcap}; i++) {{')
-            c.append(f'{indent}            if (sys->m_{tmid}[i].state == {fst}) {{ target_slot = i; break; }}')
-            c.append(f'{indent}        }}')
-            c.append(f'{indent}        if (target_slot < 0) {{')
-            c.append(f'{indent}            target_slot = (int)(sys->evict_{tmid} % (uint16_t){tcap});')
-            c.append(f'{indent}            sys->evict_{tmid}++;')
-            c.append(f'{indent}            {tmod["prefix"]}_init(&sys->m_{tmid}[target_slot]);')
-            c.append(f'{indent}        }}')
-            c.append(f'{indent}    }}')
+            c.append(f'{indent}    if (target_slot < 0) target_slot = {pfx}_upsert_slot_{tmid}(sys);')
 
         if mode == 'fork_from_match':
             if tmod['free_state'] is None:
@@ -507,9 +556,12 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         c.append(f'{indent}    if (target_slot >= 0) {{')
         tmod_enum = f'{PFX}_MOD_{_sanitize_ident(tmid, upper=True)}'
         if args_spec:
-            rendered = [_render_arg_expr(a, src_mod, src_msg) for a in args_spec]
-            c.append(f'{indent}        fsa_val_t rargs[{len(args_spec)}] = {{ {", ".join(rendered)} }};')
-            c.append(f'{indent}        (void){pfx}_step_mod(sys, {tmod_enum}, target_slot, now_ms, {ev_sym}, rargs, {len(args_spec)});')
+            if _is_fields_prefix(args_spec, src_mod, src_msg):
+                c.append(f'{indent}        (void){pfx}_step_mod(sys, {tmod_enum}, target_slot, now_ms, {ev_sym}, it->fields, {len(args_spec)});')
+            else:
+                rendered = [_render_arg_expr(a, src_mod, src_msg) for a in args_spec]
+                c.append(f'{indent}        fsa_val_t rargs[{len(args_spec)}] = {{ {", ".join(rendered)} }};')
+                c.append(f'{indent}        (void){pfx}_step_mod(sys, {tmod_enum}, target_slot, now_ms, {ev_sym}, rargs, {len(args_spec)});')
         else:
             c.append(f'{indent}        (void){pfx}_step_mod(sys, {tmod_enum}, target_slot, now_ms, {ev_sym}, NULL, 0);')
         c.append(f'{indent}        {matched_flag_var} = 1;')
@@ -528,9 +580,12 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
             if route.get('when_field_eq'):
                 emit_when_check(route['when_field_eq'], src_mod, src_msg, f'goto skip_host_out_{lid};', indent + '    ')
             if route.get('fields'):
-                rendered = [_render_arg_expr(a, src_mod, src_msg) for a in route['fields']]
-                c.append(f'{indent}    fsa_val_t hargs[{len(rendered)}] = {{ {", ".join(rendered)} }};')
-                c.append(f'{indent}    if (sys->on_output) sys->on_output(sys->output_ctx, {oid}, it->src_slot, hargs, {len(rendered)});')
+                if _is_fields_prefix(route['fields'], src_mod, src_msg):
+                    c.append(f'{indent}    if (sys->on_output) sys->on_output(sys->output_ctx, {oid}, it->src_slot, it->fields, {len(route["fields"])});')
+                else:
+                    rendered = [_render_arg_expr(a, src_mod, src_msg) for a in route['fields']]
+                    c.append(f'{indent}    fsa_val_t hargs[{len(rendered)}] = {{ {", ".join(rendered)} }};')
+                    c.append(f'{indent}    if (sys->on_output) sys->on_output(sys->output_ctx, {oid}, it->src_slot, hargs, {len(rendered)});')
             else:
                 c.append(f'{indent}    if (sys->on_output) sys->on_output(sys->output_ctx, {oid}, it->src_slot, it->fields, it->nfields);')
             if route.get('when_field_eq'):
@@ -549,9 +604,12 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
             if route.get('when_field_eq'):
                 emit_when_check(route['when_field_eq'], src_mod, src_msg, f'goto skip_route_{lid};', indent + '    ')
             if args_spec:
-                rendered = [_render_arg_expr(a, src_mod, src_msg) for a in args_spec]
-                c.append(f'{indent}    fsa_val_t rargs[{len(args_spec)}] = {{ {", ".join(rendered)} }};')
-                c.append(f'{indent}    (void){pfx}_step_mod(sys, {tmod_enum}, (int)({slot_expr}), now_ms, {ev_sym}, rargs, {len(args_spec)});')
+                if _is_fields_prefix(args_spec, src_mod, src_msg):
+                    c.append(f'{indent}    (void){pfx}_step_mod(sys, {tmod_enum}, (int)({slot_expr}), now_ms, {ev_sym}, it->fields, {len(args_spec)});')
+                else:
+                    rendered = [_render_arg_expr(a, src_mod, src_msg) for a in args_spec]
+                    c.append(f'{indent}    fsa_val_t rargs[{len(args_spec)}] = {{ {", ".join(rendered)} }};')
+                    c.append(f'{indent}    (void){pfx}_step_mod(sys, {tmod_enum}, (int)({slot_expr}), now_ms, {ev_sym}, rargs, {len(args_spec)});')
             else:
                 c.append(f'{indent}    (void){pfx}_step_mod(sys, {tmod_enum}, (int)({slot_expr}), now_ms, {ev_sym}, NULL, 0);')
             if route.get('when_field_eq'):
@@ -588,18 +646,57 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         else:
             raise ValueError(f'Unsupported route kind: {rk}')
 
-    # Emit drain_bus
-    c.extend([
-        f'static void {pfx}_drain_bus({pfx}_system_t *sys, int64_t now_ms) {{',
-        '    while (sys->bus_count > 0U) {',
-        f'        const {pfx}_bus_item_t *it = &sys->bus[sys->bus_head];',
-        f'        sys->bus_head = (uint16_t)((sys->bus_head + 1U) % (uint16_t){PFX}_BUS_QUEUE_CAP);',
-        '        sys->bus_count--;',
-        '        switch (it->src_mod) {',
-    ])
+    # Emit shared upsert slot allocator/evictor helpers
+    upsert_mids = []
+    upsert_seen = set()
+
+    def _collect_upsert_targets(rv):
+        if not rv:
+            return
+        rlist = rv if isinstance(rv, list) else [rv]
+        for item in rlist:
+            if item.get('kind') == 'upsert' and item.get('target'):
+                tid = item['target']
+                if tid not in upsert_seen:
+                    upsert_seen.add(tid)
+                    upsert_mids.append(tid)
+            for att in item.get('attempts', []):
+                if att.get('kind') == 'upsert' and att.get('target'):
+                    tid = att['target']
+                    if tid not in upsert_seen:
+                        upsert_seen.add(tid)
+                        upsert_mids.append(tid)
+            _collect_upsert_targets(item.get('on_miss'))
+
+    for rv in routes.values():
+        _collect_upsert_targets(rv)
+
+    for tmid in upsert_mids:
+        tmod = modules[tmid]
+        tcap = tmod['capacity']
+        if tmod['free_state'] is None:
+            raise ValueError(f'upsert requires free_state on {tmid}')
+        fst = _state_enum_sym(tmod, tmod['free_state'])
+        c.extend([
+            f'static int {pfx}_upsert_slot_{tmid}({pfx}_system_t *sys) {{',
+            f'    for (int i = 0; i < {tcap}; i++) {{',
+            f'        if (sys->m_{tmid}[i].state == {fst}) return i;',
+            '    }',
+            f'    int slot = (int)(sys->evict_{tmid} % (uint16_t){tcap});',
+            f'    sys->evict_{tmid}++;',
+            f'    {tmod["prefix"]}_init(&sys->m_{tmid}[slot]);',
+            '    return slot;',
+            '}',
+            '',
+        ])
+
+    # Emit drain_bus with deduplicated route bodies and fast passthrough host_out
+    lbl_re = re.compile(r'\bskip_(?:attempt|host_out|route)_\d+\b')
+    rbody_map = {}
+    rbody_list = []
+    mod_msg_routes = []
     for mid in mod_order:
         mp = modules[mid]
-        mod_enum = f'{PFX}_MOD_{_sanitize_ident(mid, upper=True)}'
         mod_routes = []
         for rkey, rval in routes.items():
             rmod, rmsg = rkey.split('.', 1)
@@ -608,15 +705,57 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
                 mod_routes.append((rmsg, rlist))
         if not mod_routes:
             continue
-        c.append(f'            case {mod_enum}: {{')
-        c.append('                switch (it->msg_id) {')
+        msg_entries = []
         for rmsg, rlist in mod_routes:
             mid_idx = mp['messages'].index(rmsg)
-            c.append(f'                    case {mid_idx}: {{')
+            if (len(rlist) == 1 and rlist[0].get('kind') == 'host_out'
+                    and not rlist[0].get('when_field_eq') and not rlist[0].get('fields')):
+                oid = f'{PFX}_OUT_{_sanitize_ident(rlist[0]["out_id"], upper=True)}'
+                msg_entries.append((mid_idx, 'host_out', oid))
+                continue
+            mark = len(c)
             for r in rlist:
-                emit_single_route(r, mp, rmsg, '                        ')
-            c.append('                        break;')
-            c.append('                    }')
+                emit_single_route(r, mp, rmsg, '                ')
+            raw_body = c[mark:]
+            del c[mark:]
+            lbl_idx = {}
+
+            def _norm_lbl(match):
+                sym = match.group(0)
+                if sym not in lbl_idx:
+                    lbl_idx[sym] = f'__LBL_{len(lbl_idx)}__'
+                return lbl_idx[sym]
+
+            norm_body = [lbl_re.sub(_norm_lbl, ln) for ln in raw_body]
+            norm_key = '\n'.join(norm_body)
+            if norm_key not in rbody_map:
+                rbody_map[norm_key] = len(rbody_list)
+                rbody_list.append(norm_body)
+            msg_entries.append((mid_idx, 'rbody', rbody_map[norm_key]))
+        mod_msg_routes.append((mid, msg_entries))
+
+    c.extend([
+        f'static void {pfx}_drain_bus({pfx}_system_t *sys, int64_t now_ms) {{',
+        f'    (void){pfx}_bytes_match;',
+        '    while (sys->bus_count > 0U) {',
+        f'        const {pfx}_bus_item_t *it = &sys->bus[sys->bus_head];',
+        f'        sys->bus_head = (uint16_t)((sys->bus_head + 1U) % (uint16_t){PFX}_BUS_QUEUE_CAP);',
+        '        sys->bus_count--;',
+        '        int rbody = -1;',
+        '        int host_out = -1;',
+        '        (void)rbody;',
+        '        (void)host_out;',
+        '        switch (it->src_mod) {',
+    ])
+    for mid, msg_entries in mod_msg_routes:
+        mod_enum = f'{PFX}_MOD_{_sanitize_ident(mid, upper=True)}'
+        c.append(f'            case {mod_enum}: {{')
+        c.append('                switch (it->msg_id) {')
+        for mid_idx, rkind, rval in msg_entries:
+            if rkind == 'host_out':
+                c.append(f'                    case {mid_idx}: host_out = {rval}; break;')
+            else:
+                c.append(f'                    case {mid_idx}: rbody = {rval}; break;')
         c.append('                    default: break;')
         c.append('                }')
         c.append('                break;')
@@ -624,6 +763,24 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
     c.extend([
         '            default: break;',
         '        }',
+        '        if (host_out >= 0) {',
+        '            if (sys->on_output) sys->on_output(sys->output_ctx, host_out, it->src_slot, it->fields, it->nfields);',
+        '            continue;',
+        '        }',
+    ])
+    if rbody_list:
+        c.append('        switch (rbody) {')
+        for rb_id, norm_body in enumerate(rbody_list):
+            c.append(f'            case {rb_id}: {{')
+            for ln in norm_body:
+                c.append(re.sub(r'__LBL_(\d+)__', lambda m: f'rb{rb_id}_L{m.group(1)}', ln))
+            c.append('                break;')
+            c.append('            }')
+        c.extend([
+            '            default: break;',
+            '        }',
+        ])
+    c.extend([
         '    }',
         '}',
         '',
@@ -750,112 +907,32 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         '',
     ])
 
-    # Slot allocators and read-only getters
-    if any(modules[mid]['byte_vars'] for mid in mod_order):
-        c.extend([
-            f'static uint16_t {pfx}_copy_bytes(const uint8_t *src, uint16_t len, uint8_t *dst, uint16_t cap) {{',
-            '    uint16_t n = len < cap ? len : cap;',
-            '    if (dst && n > 0U) memcpy(dst, src, n);',
-            '    return n;',
-            '}',
-            '',
-        ])
-    for mid in mod_order:
-        mp = modules[mid]
-        c.append(f'int {pfx}_alloc_{mid}({pfx}_system_t *sys) {{')
-        if mp['free_state'] is not None:
-            fst = _state_enum_sym(mp, mp['free_state'])
-            c.append('    if (!sys) return -1;')
-            c.append(f'    for (int i = 0; i < {mp["capacity"]}; i++) {{')
-            c.append(f'        if (sys->m_{mid}[i].state == {fst}) return i;')
-            c.append('    }')
-            c.append('    return -1;')
-        else:
-            c.append('    (void)sys; return 0;')
-        c.append('}')
-        c.append(f'int {pfx}_get_{mid}_state(const {pfx}_system_t *sys, int slot) {{')
-        c.append(f'    if (!sys || slot < 0 || slot >= {mp["capacity"]}) return -1;')
-        c.append(f'    return sys->m_{mid}[slot].state;')
-        c.append('}')
-        c.append(f'int64_t {pfx}_get_{mid}_var_int(const {pfx}_system_t *sys, int slot, int var_idx) {{')
-        c.append(f'    if (!sys || slot < 0 || slot >= {mp["capacity"]} || var_idx < 0 || var_idx >= {mp["prefix"].upper()}_NUM_SCALAR_VARS) return 0;')
-        c.append(f'    return sys->m_{mid}[slot].v[var_idx];')
-        c.append('}')
-        if mp['byte_vars']:
-            c.append(f'uint16_t {pfx}_get_{mid}_var_bytes(const {pfx}_system_t *sys, int slot, int bvar_idx, uint8_t *dst, uint16_t cap) {{')
-            c.append(f'    if (!sys || slot < 0 || slot >= {mp["capacity"]} || bvar_idx < 0 || bvar_idx >= {mp["prefix"].upper()}_NUM_BYTE_VARS) return 0U;')
-            c.append(f'    return {pfx}_copy_bytes(sys->m_{mid}[slot].bdata[bvar_idx], sys->m_{mid}[slot].blen[bvar_idx], dst, cap);')
-            c.append('}')
-        c.append('')
-
-    # Entrypoints (via shared helper to minimize code duplication)
-    if entrypoints:
-        c.extend([
-            f'static int {pfx}_run_ep({pfx}_system_t *sys, int64_t now_ms, int hook_kind, '
-            f'int mod_id, int slot, int event, const fsa_val_t *args, int nargs) {{',
-            '    if (!sys) return -FSA_ERR_INVALID_ARG;',
-            '    (void)hook_kind;',
-        ])
-        if hooks.get('actor'):
-            c.append('    if (hook_kind == 1) {')
-            emit_hook('rx_begin', 'now_ms', '        ')
-            c.append('    } else if (hook_kind == 2) {')
-            emit_hook('api_begin', 'now_ms', '        ')
-            c.append('    }')
-        c.extend([
-            f'    int rc = {pfx}_step_mod(sys, mod_id, slot, now_ms, event, args, nargs);',
-            f'    if (rc == FSA_OK) {pfx}_drain_bus(sys, now_ms);',
-        ])
-        if hooks.get('actor'):
-            c.append('    if (hook_kind != 0) {')
-            emit_hook('end', 'now_ms', '        ')
-            c.append('    }')
-        c.extend([
-            '    return rc;',
-            '}',
-            '',
-        ])
-
-    for ep in entrypoints:
-        ep_name = ep['name']
-        tmid = ep['target']
-        tmod = modules[tmid]
-        tmod_enum = _mod_enum(tmid)
-        ev_sym = _ev_enum_sym(tmod, ep['event'])
-        slot_mode = ep.get('slot_mode', 'singleton')
-        params = [f'{pfx}_system_t *sys', 'int64_t now_ms']
-        if slot_mode == 'slot_arg':
-            params.append('int slot')
-        arg_vals = []
-        for prm in ep.get('params', []):
-            pt = prm['type']
-            pn = prm['name']
-            if pt == 'bytes':
-                params.extend([f'const uint8_t *{pn}_ptr', f'uint16_t {pn}_len'])
-                arg_vals.append(f'fsa_val_bytes({pn}_ptr, {pn}_len)')
-            elif pt == 'bool':
-                params.append(f'int {pn}')
-                arg_vals.append(f'fsa_val_bool({pn})')
-            elif pt == 'seq32':
-                params.append(f'uint32_t {pn}')
-                arg_vals.append(f'fsa_val_seq32({pn})')
-            elif pt == 'string':
-                params.append(f'int64_t {pn}')
-                arg_vals.append(f'fsa_val_str_id({pn})')
-            else:
-                params.append(f'int64_t {pn}')
-                arg_vals.append(f'fsa_val_int({pn})')
-
-        c.append(f'int {pfx}_{ep_name}({", ".join(params)}) {{')
-        slot_expr = 'slot' if slot_mode == 'slot_arg' else '0'
-        hkind = 1 if ep.get('is_rx') else (2 if ep.get('is_api') else 0)
-        if arg_vals:
-            c.append(f'    fsa_val_t args[{len(arg_vals)}] = {{ {", ".join(arg_vals)} }};')
-            c.append(f'    return {pfx}_run_ep(sys, now_ms, {hkind}, {tmod_enum}, {slot_expr}, {ev_sym}, args, {len(arg_vals)});')
-        else:
-            c.append(f'    return {pfx}_run_ep(sys, now_ms, {hkind}, {tmod_enum}, {slot_expr}, {ev_sym}, NULL, 0);')
-        c.append('}')
-        c.append('')
+    # Entrypoint dispatcher
+    c.extend([
+        f'int {pfx}_run_ep({pfx}_system_t *sys, int64_t now_ms, int hook_kind, '
+        f'int mod_id, int slot, int event, const fsa_val_t *args, int nargs) {{',
+        '    if (!sys) return -FSA_ERR_INVALID_ARG;',
+        '    (void)hook_kind;',
+    ])
+    if hooks.get('actor'):
+        c.append('    if (hook_kind == 1) {')
+        emit_hook('rx_begin', 'now_ms', '        ')
+        c.append('    } else if (hook_kind == 2) {')
+        emit_hook('api_begin', 'now_ms', '        ')
+        c.append('    }')
+    c.extend([
+        f'    int rc = {pfx}_step_mod(sys, mod_id, slot, now_ms, event, args, nargs);',
+        f'    if (rc == FSA_OK) {pfx}_drain_bus(sys, now_ms);',
+    ])
+    if hooks.get('actor'):
+        c.append('    if (hook_kind != 0) {')
+        emit_hook('end', 'now_ms', '        ')
+        c.append('    }')
+    c.extend([
+        '    return rc;',
+        '}',
+        '',
+    ])
 
     return '\n'.join(h), '\n'.join(c), modules, mod_order
 

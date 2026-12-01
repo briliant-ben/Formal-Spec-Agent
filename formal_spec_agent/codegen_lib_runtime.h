@@ -46,6 +46,12 @@ typedef struct {
 } fsa_arena_t;
 
 typedef struct {
+    fsa_arena_t *arena;
+    int *err;
+    uint16_t byte_cap;
+} fsa_rt_ctx_t;
+
+typedef struct {
     uint8_t kind;
     int64_t i64;
     fsa_slice_t bytes;
@@ -153,6 +159,7 @@ FSA_RT_DECL int64_t fsa_read_u16be(fsa_slice_t a, int64_t offset, uint16_t byte_
 FSA_RT_DECL int64_t fsa_read_u32be(fsa_slice_t a, int64_t offset, uint16_t byte_cap, int *err);
 FSA_RT_DECL int fsa_slice_eq(fsa_slice_t a, fsa_slice_t b);
 FSA_RT_DECL fsa_slice_t fsa_concat(fsa_arena_t *arena, fsa_slice_t a, fsa_slice_t b, uint16_t byte_cap, int *err);
+FSA_RT_DECL fsa_slice_t fsa_concatv(fsa_arena_t *arena, const fsa_slice_t *parts, size_t n, uint16_t byte_cap, int *err);
 FSA_RT_DECL fsa_slice_t fsa_concat3(fsa_arena_t *arena, fsa_slice_t a, fsa_slice_t b, fsa_slice_t c, uint16_t byte_cap, int *err);
 FSA_RT_DECL fsa_slice_t fsa_concat4(fsa_arena_t *arena, fsa_slice_t a, fsa_slice_t b, fsa_slice_t c, fsa_slice_t d, uint16_t byte_cap, int *err);
 FSA_RT_DECL fsa_slice_t fsa_pack8(fsa_arena_t *arena, int64_t n, uint16_t byte_cap, int *err);
@@ -165,6 +172,21 @@ FSA_RT_DECL int fsa_norm_event_args(
     int event, int num_events, const uint8_t *ev_origin, const int *ev_nfields,
     const uint8_t *ev_kinds_flat, int kinds_stride,
     const fsa_val_t *args, int nargs, uint16_t byte_cap, fsa_val_t *ev_norm);
+FSA_RT_DECL int64_t fsa_rt_add(const fsa_rt_ctx_t *rt, int64_t a, int64_t b);
+FSA_RT_DECL int64_t fsa_rt_sub(const fsa_rt_ctx_t *rt, int64_t a, int64_t b);
+FSA_RT_DECL int64_t fsa_rt_mul(const fsa_rt_ctx_t *rt, int64_t a, int64_t b);
+FSA_RT_DECL fsa_slice_t fsa_rt_slice(const fsa_rt_ctx_t *rt, fsa_slice_t a, int64_t offset, int64_t count);
+FSA_RT_DECL int64_t fsa_rt_at(const fsa_rt_ctx_t *rt, fsa_slice_t a, int64_t offset);
+FSA_RT_DECL int64_t fsa_rt_u16be(const fsa_rt_ctx_t *rt, fsa_slice_t a, int64_t offset);
+FSA_RT_DECL int64_t fsa_rt_u32be(const fsa_rt_ctx_t *rt, fsa_slice_t a, int64_t offset);
+FSA_RT_DECL fsa_slice_t fsa_rt_cat(const fsa_rt_ctx_t *rt, fsa_slice_t a, fsa_slice_t b);
+FSA_RT_DECL fsa_slice_t fsa_rt_catv(const fsa_rt_ctx_t *rt, const fsa_slice_t *parts, size_t n);
+FSA_RT_DECL fsa_slice_t fsa_rt_p8(const fsa_rt_ctx_t *rt, int64_t n);
+FSA_RT_DECL fsa_slice_t fsa_rt_p16(const fsa_rt_ctx_t *rt, int64_t n);
+FSA_RT_DECL fsa_slice_t fsa_rt_p32(const fsa_rt_ctx_t *rt, int64_t n);
+FSA_RT_DECL int64_t fsa_rt_csum(const fsa_rt_ctx_t *rt, fsa_slice_t a);
+FSA_RT_DECL void fsa_rt_assign(const fsa_rt_ctx_t *rt, uint8_t *dst, uint16_t *dst_len, fsa_slice_t src);
+FSA_RT_DECL void fsa_rt_pe_bytes(const fsa_rt_ctx_t *rt, fsa_val_t *dst, fsa_slice_t bs, int has_cb);
 
 #if !defined(FSA_RUNTIME_SHARED) || defined(FSA_RUNTIME_IMPLEMENTATION)
 
@@ -267,11 +289,8 @@ FSA_RT_DEF int64_t fsa_read_u16be(fsa_slice_t a, int64_t offset, uint16_t byte_c
 }
 
 FSA_RT_DEF int64_t fsa_read_u32be(fsa_slice_t a, int64_t offset, uint16_t byte_cap, int *err) {
-    int64_t b0 = fsa_slice_at_or_zero(a, offset, byte_cap, err);
-    int64_t b1 = fsa_slice_at_or_zero(a, fsa_add(offset, INT64_C(1), err), byte_cap, err);
-    int64_t b2 = fsa_slice_at_or_zero(a, fsa_add(offset, INT64_C(2), err), byte_cap, err);
-    int64_t b3 = fsa_slice_at_or_zero(a, fsa_add(offset, INT64_C(3), err), byte_cap, err);
-    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+    return (fsa_read_u16be(a, offset, byte_cap, err) << 16) |
+           fsa_read_u16be(a, fsa_add(offset, INT64_C(2), err), byte_cap, err);
 }
 
 FSA_RT_DEF int fsa_slice_eq(fsa_slice_t a, fsa_slice_t b) {
@@ -280,56 +299,43 @@ FSA_RT_DEF int fsa_slice_eq(fsa_slice_t a, fsa_slice_t b) {
     return memcmp(a.ptr, b.ptr, a.len) == 0;
 }
 
-FSA_RT_DEF fsa_slice_t fsa_concat(fsa_arena_t *arena, fsa_slice_t a, fsa_slice_t b, uint16_t byte_cap, int *err) {
+FSA_RT_DEF fsa_slice_t fsa_concatv(fsa_arena_t *arena, const fsa_slice_t *parts, size_t n, uint16_t byte_cap, int *err) {
     fsa_slice_t empty = {NULL, 0};
-    if (a.len > byte_cap || b.len > byte_cap || b.len > byte_cap - a.len) {
-        if (err && !*err) *err = FSA_ERR_BYTE_CAP;
-        return empty;
+    if (err && *err) return empty;
+    size_t total = 0U;
+    for (size_t i = 0U; i < n; i++) {
+        if ((size_t)parts[i].len > (size_t)byte_cap - total) {
+            if (err && !*err) *err = FSA_ERR_BYTE_CAP;
+            return empty;
+        }
+        total += (size_t)parts[i].len;
     }
-    uint16_t total = (uint16_t)(a.len + b.len);
-    if (total == 0) return empty;
+    if (total == 0U) return empty;
     uint8_t *p = fsa_arena_alloc(arena, total, err);
     if (!p) return empty;
-    if (a.len) memcpy(p, a.ptr, a.len);
-    if (b.len) memcpy(p + a.len, b.ptr, b.len);
-    return fsa_slice_make(p, total);
+    size_t off = 0U;
+    for (size_t i = 0U; i < n; i++) {
+        if (parts[i].len) {
+            memcpy(p + off, parts[i].ptr, parts[i].len);
+            off += (size_t)parts[i].len;
+        }
+    }
+    return fsa_slice_make(p, (uint16_t)total);
+}
+
+FSA_RT_DEF fsa_slice_t fsa_concat(fsa_arena_t *arena, fsa_slice_t a, fsa_slice_t b, uint16_t byte_cap, int *err) {
+    fsa_slice_t parts[2] = { a, b };
+    return fsa_concatv(arena, parts, 2U, byte_cap, err);
 }
 
 FSA_RT_DEF fsa_slice_t fsa_concat3(fsa_arena_t *arena, fsa_slice_t a, fsa_slice_t b, fsa_slice_t c, uint16_t byte_cap, int *err) {
-    fsa_slice_t empty = {NULL, 0};
-    if (a.len > byte_cap || b.len > (uint16_t)(byte_cap - a.len) || c.len > (uint16_t)(byte_cap - a.len - b.len)) {
-        if (err && !*err) *err = FSA_ERR_BYTE_CAP;
-        return empty;
-    }
-    uint16_t total = (uint16_t)(a.len + b.len + c.len);
-    if (total == 0) return empty;
-    uint8_t *p = fsa_arena_alloc(arena, total, err);
-    if (!p) return empty;
-    uint16_t off = 0;
-    if (a.len) { memcpy(p + off, a.ptr, a.len); off = (uint16_t)(off + a.len); }
-    if (b.len) { memcpy(p + off, b.ptr, b.len); off = (uint16_t)(off + b.len); }
-    if (c.len) { memcpy(p + off, c.ptr, c.len); }
-    return fsa_slice_make(p, total);
+    fsa_slice_t parts[3] = { a, b, c };
+    return fsa_concatv(arena, parts, 3U, byte_cap, err);
 }
 
 FSA_RT_DEF fsa_slice_t fsa_concat4(fsa_arena_t *arena, fsa_slice_t a, fsa_slice_t b, fsa_slice_t c, fsa_slice_t d, uint16_t byte_cap, int *err) {
-    fsa_slice_t empty = {NULL, 0};
-    if (a.len > byte_cap || b.len > (uint16_t)(byte_cap - a.len) ||
-        c.len > (uint16_t)(byte_cap - a.len - b.len) ||
-        d.len > (uint16_t)(byte_cap - a.len - b.len - c.len)) {
-        if (err && !*err) *err = FSA_ERR_BYTE_CAP;
-        return empty;
-    }
-    uint16_t total = (uint16_t)(a.len + b.len + c.len + d.len);
-    if (total == 0) return empty;
-    uint8_t *p = fsa_arena_alloc(arena, total, err);
-    if (!p) return empty;
-    uint16_t off = 0;
-    if (a.len) { memcpy(p + off, a.ptr, a.len); off = (uint16_t)(off + a.len); }
-    if (b.len) { memcpy(p + off, b.ptr, b.len); off = (uint16_t)(off + b.len); }
-    if (c.len) { memcpy(p + off, c.ptr, c.len); off = (uint16_t)(off + c.len); }
-    if (d.len) { memcpy(p + off, d.ptr, d.len); }
-    return fsa_slice_make(p, total);
+    fsa_slice_t parts[4] = { a, b, c, d };
+    return fsa_concatv(arena, parts, 4U, byte_cap, err);
 }
 
 FSA_RT_DEF fsa_slice_t fsa_pack8(fsa_arena_t *arena, int64_t n, uint16_t byte_cap, int *err) {
@@ -473,6 +479,71 @@ FSA_RT_DEF int fsa_norm_event_args(
         return FSA_ERR_INVALID_ARG;
     }
     return FSA_OK;
+}
+
+FSA_RT_DEF int64_t fsa_rt_add(const fsa_rt_ctx_t *rt, int64_t a, int64_t b) {
+    return fsa_add(a, b, rt->err);
+}
+
+FSA_RT_DEF int64_t fsa_rt_sub(const fsa_rt_ctx_t *rt, int64_t a, int64_t b) {
+    return fsa_sub(a, b, rt->err);
+}
+
+FSA_RT_DEF int64_t fsa_rt_mul(const fsa_rt_ctx_t *rt, int64_t a, int64_t b) {
+    return fsa_mul(a, b, rt->err);
+}
+
+FSA_RT_DEF fsa_slice_t fsa_rt_slice(const fsa_rt_ctx_t *rt, fsa_slice_t a, int64_t offset, int64_t count) {
+    return fsa_slice_sub(a, offset, count, rt->byte_cap, rt->err);
+}
+
+FSA_RT_DEF int64_t fsa_rt_at(const fsa_rt_ctx_t *rt, fsa_slice_t a, int64_t offset) {
+    return fsa_slice_at_or_zero(a, offset, rt->byte_cap, rt->err);
+}
+
+FSA_RT_DEF int64_t fsa_rt_u16be(const fsa_rt_ctx_t *rt, fsa_slice_t a, int64_t offset) {
+    return fsa_read_u16be(a, offset, rt->byte_cap, rt->err);
+}
+
+FSA_RT_DEF int64_t fsa_rt_u32be(const fsa_rt_ctx_t *rt, fsa_slice_t a, int64_t offset) {
+    return fsa_read_u32be(a, offset, rt->byte_cap, rt->err);
+}
+
+FSA_RT_DEF fsa_slice_t fsa_rt_cat(const fsa_rt_ctx_t *rt, fsa_slice_t a, fsa_slice_t b) {
+    return fsa_concat(rt->arena, a, b, rt->byte_cap, rt->err);
+}
+
+FSA_RT_DEF fsa_slice_t fsa_rt_catv(const fsa_rt_ctx_t *rt, const fsa_slice_t *parts, size_t n) {
+    return fsa_concatv(rt->arena, parts, n, rt->byte_cap, rt->err);
+}
+
+FSA_RT_DEF fsa_slice_t fsa_rt_p8(const fsa_rt_ctx_t *rt, int64_t n) {
+    return fsa_pack8(rt->arena, n, rt->byte_cap, rt->err);
+}
+
+FSA_RT_DEF fsa_slice_t fsa_rt_p16(const fsa_rt_ctx_t *rt, int64_t n) {
+    return fsa_pack16be(rt->arena, n, rt->byte_cap, rt->err);
+}
+
+FSA_RT_DEF fsa_slice_t fsa_rt_p32(const fsa_rt_ctx_t *rt, int64_t n) {
+    return fsa_pack32be(rt->arena, n, rt->byte_cap, rt->err);
+}
+
+FSA_RT_DEF int64_t fsa_rt_csum(const fsa_rt_ctx_t *rt, fsa_slice_t a) {
+    return fsa_checksum16(a, rt->byte_cap, rt->err);
+}
+
+FSA_RT_DEF void fsa_rt_assign(const fsa_rt_ctx_t *rt, uint8_t *dst, uint16_t *dst_len, fsa_slice_t src) {
+    fsa_buf_assign(dst, dst_len, rt->byte_cap, src, rt->err);
+}
+
+FSA_RT_DEF void fsa_rt_pe_bytes(const fsa_rt_ctx_t *rt, fsa_val_t *dst, fsa_slice_t bs, int has_cb) {
+    if ((size_t)bs.len > (size_t)rt->byte_cap) {
+        if (!*rt->err) *rt->err = FSA_ERR_BYTE_CAP;
+    } else if (has_cb) {
+        *dst = fsa_val_bytes(NULL, 0);
+        dst->bytes = fsa_arena_copy(rt->arena, bs, rt->byte_cap, rt->err);
+    }
 }
 
 #endif /* !FSA_RUNTIME_SHARED || FSA_RUNTIME_IMPLEMENTATION */
