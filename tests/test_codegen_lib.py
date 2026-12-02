@@ -557,6 +557,98 @@ int main(int argc, char **argv) {
                 flush=True,
             )
 
+    def test_packed_byte_var_caps_shrinks_machine_and_checks_per_var_cap(self):
+        model = {
+            'ir_version': '0.6',
+            'semantics': 'flat-efsm-atomic-ordered-v1',
+            'protocol': 'packed_cap_probe',
+            'scope': {'terminal_states': [], 'excluded': ['toy']},
+            'requirements': {'PACK': {'source': 's.md#pack', 'interpretation': 'packed caps'}},
+            'states': ['READY'],
+            'initial_state': 'READY',
+            'timers': {},
+            'variables': {
+                'ip': {'type': 'bytes', 'initial': [10, 0, 0, 1]},
+                'buf': {'type': 'bytes', 'initial': []},
+            },
+            'events': {
+                'set_ip': {'origin': 'application', 'fields': {'v': 'bytes'}},
+                'set_buf': {'origin': 'application', 'fields': {'v': 'bytes'}},
+            },
+            'messages': {},
+            'transitions': [
+                {
+                    'id': 'set_ip_rule',
+                    'from': 'READY',
+                    'event': 'set_ip',
+                    'to': 'READY',
+                    'guard': True,
+                    'actions': [{'set': {'var': 'ip', 'value': {'event': 'v'}}}],
+                    'requirements': ['PACK'],
+                },
+                {
+                    'id': 'set_buf_rule',
+                    'from': 'READY',
+                    'event': 'set_buf',
+                    'to': 'READY',
+                    'guard': True,
+                    'actions': [{'set': {'var': 'buf', 'value': {'event': 'v'}}}],
+                    'requirements': ['PACK'],
+                },
+            ],
+            'invariants': [{'id': 'OK', 'assert': True, 'requirements': ['PACK']}],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mpath = root / 'packed.json'
+            mpath.write_text(json.dumps(model), encoding='utf-8')
+            unpacked_dir = root / 'unpacked'
+            packed_dir = root / 'packed'
+            codegen_lib.generate_lib(mpath, unpacked_dir, prefix='upk', byte_cap=512)
+            meta = codegen_lib.generate_lib(
+                mpath, packed_dir, prefix='pkd', byte_cap=512,
+                byte_var_caps={'ip': 4, 'buf': 64},
+            )
+            self.assertEqual(meta['byte_pool_bytes'], 68)
+            self.assertIn('uint8_t bpool[68];', (packed_dir / 'pkd.h').read_text())
+            self.assertNotIn('bdata', (packed_dir / 'pkd.h').read_text())
+            drv = root / 'drv.c'
+            drv.write_text('''#include <assert.h>
+#include <string.h>
+#include "upk.h"
+#include "pkd.h"
+int main(void) {
+    assert(sizeof(pkd_machine_t) * 4U < sizeof(upk_machine_t));
+    pkd_machine_t m;
+    assert(pkd_init(&m) == FSA_OK);
+    assert(m.blen[PKD_BVAR_IP] == 4U && pkd_bvar_cap(PKD_BVAR_IP) == 4U && pkd_bvar_cap(PKD_BVAR_BUF) == 64U);
+    uint8_t ok4[4] = {1,2,3,4};
+    uint8_t bad5[5] = {1,2,3,4,5};
+    uint8_t ok64[64];
+    uint8_t bad65[65];
+    memset(ok64, 0xAA, sizeof(ok64));
+    memset(bad65, 0xBB, sizeof(bad65));
+    fsa_val_t a1 = fsa_val_bytes(ok4, 4);
+    assert(pkd_step(&m, 1, PKD_EV_SET_IP, &a1, 1, NULL, NULL, NULL) == FSA_OK);
+    a1 = fsa_val_bytes(bad5, 5);
+    assert(pkd_step(&m, 2, PKD_EV_SET_IP, &a1, 1, NULL, NULL, NULL) == -FSA_ERR_BYTE_CAP);
+    assert(memcmp(pkd_bvar_cptr(&m, PKD_BVAR_IP), ok4, 4) == 0);
+    a1 = fsa_val_bytes(ok64, 64);
+    assert(pkd_step(&m, 3, PKD_EV_SET_BUF, &a1, 1, NULL, NULL, NULL) == FSA_OK);
+    a1 = fsa_val_bytes(bad65, 65);
+    assert(pkd_step(&m, 4, PKD_EV_SET_BUF, &a1, 1, NULL, NULL, NULL) == -FSA_ERR_BYTE_CAP);
+    assert(m.blen[PKD_BVAR_BUF] == 64U && memcmp(pkd_bvar_cptr(&m, PKD_BVAR_IP), ok4, 4) == 0);
+    return 0;
+}
+''')
+            exe = root / 'drv'
+            _compile([
+                CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-Wsign-compare', '-Wtype-limits',
+                '-I', str(unpacked_dir), '-I', str(packed_dir),
+                str(drv), str(unpacked_dir / 'upk.c'), str(packed_dir / 'pkd.c'), '-o', str(exe),
+            ])
+            subprocess.run([str(exe)], check=True, timeout=15)
+
 
 if __name__ == '__main__':
     unittest.main()

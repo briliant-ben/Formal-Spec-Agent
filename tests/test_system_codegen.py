@@ -347,6 +347,148 @@ int main(void) {
                 n = int(n_str)
                 self.assertEqual(int(got_str), internet_checksum16(ref_buf[:n]))
 
+    def test_packed_system_byte_var_caps_and_bus_pool_wrap_overflow(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mod_model = {
+                'ir_version': '0.6',
+                'semantics': 'flat-efsm-atomic-ordered-v1',
+                'protocol': 'pool_node',
+                'scope': {'terminal_states': [], 'excluded': ['toy']},
+                'requirements': {'POOL': {'source': 's.md#pool', 'interpretation': 'pool'}},
+                'states': ['IDLE'],
+                'initial_state': 'IDLE',
+                'timers': {},
+                'variables': {
+                    'tag': {'type': 'bytes', 'initial': [1, 2, 3, 4]},
+                    'buf': {'type': 'bytes', 'initial': []},
+                },
+                'events': {
+                    'send': {'origin': 'application', 'fields': {'payload': 'bytes'}},
+                    'hop': {'origin': 'network', 'fields': {'payload': 'bytes'}},
+                },
+                'messages': {
+                    'loop_msg': {'fields': {'payload': 'bytes'}},
+                    'out_msg': {'fields': {'payload': 'bytes'}},
+                },
+                'transitions': [
+                    {
+                        'id': 'echo_pair',
+                        'from': 'IDLE',
+                        'event': 'send',
+                        'to': 'IDLE',
+                        'guard': True,
+                        'actions': [
+                            {'set': {'var': 'buf', 'value': {'event': 'payload'}}},
+                            {'emit': {'message': 'loop_msg', 'fields': {'payload': {'var': 'buf'}}}},
+                            {'emit': {'message': 'loop_msg', 'fields': {'payload': {'var': 'buf'}}}},
+                            {'emit': {'message': 'out_msg', 'fields': {'payload': {'var': 'buf'}}}},
+                        ],
+                        'requirements': ['POOL'],
+                    },
+                    {
+                        'id': 'hop_out',
+                        'from': 'IDLE',
+                        'event': 'hop',
+                        'to': 'IDLE',
+                        'guard': True,
+                        'actions': [
+                            {'emit': {'message': 'out_msg', 'fields': {'payload': {'event': 'payload'}}}},
+                        ],
+                        'requirements': ['POOL'],
+                    },
+                ],
+                'invariants': [{'id': 'OK', 'assert': True, 'requirements': ['POOL']}],
+            }
+            mpath = root / 'node.json'
+            mpath.write_text(json.dumps(mod_model), encoding='utf-8')
+            recipe = {
+                'schema': 'fsa-system-v1',
+                'system_name': 'pk_sys',
+                'bus_queue_cap': 8,
+                'bus_byte_cap': 16,
+                'bus_pool_bytes': 28,
+                'modules': {
+                    'node': {
+                        'model': 'node.json',
+                        'prefix': 'pn',
+                        'capacity': 2,
+                        'byte_cap': 512,
+                        'byte_var_caps': {'tag': 4, 'buf': 32},
+                    }
+                },
+                'host_outputs': ['OUT_PKT'],
+                'routes': {
+                    'node.loop_msg': {
+                        'kind': 'singleton',
+                        'target': 'node',
+                        'event': 'hop',
+                        'args': [{'from_field': 'payload'}],
+                    },
+                    'node.out_msg': {'kind': 'host_out', 'out_id': 'OUT_PKT'},
+                },
+                'entrypoints': [
+                    {
+                        'name': 'send',
+                        'target': 'node',
+                        'slot_mode': 'singleton',
+                        'event': 'send',
+                        'params': [{'name': 'payload', 'type': 'bytes'}],
+                    }
+                ],
+            }
+            rpath = root / 'recipe.json'
+            rpath.write_text(json.dumps(recipe), encoding='utf-8')
+            out = root / 'gen'
+            manifest = system_codegen.generate_system(rpath, out)
+            self.assertEqual(manifest['modules']['node']['byte_pool_bytes'], 36)
+            drv = root / 'drv.c'
+            drv.write_text('''#include <assert.h>
+#include <string.h>
+#include "pk_sys.h"
+static int seen = 0;
+static uint8_t hist[8][16];
+static uint16_t hist_len[8];
+static void on_out(void *ctx, int out_id, uint16_t slot, const fsa_val_t *fields, int nfields) {
+    (void)ctx; (void)slot; (void)nfields;
+    assert(out_id == PK_SYS_OUT_OUT_PKT);
+    assert(seen < 8);
+    hist_len[seen] = fields[0].bytes.len;
+    if (hist_len[seen] > 0) memcpy(hist[seen], fields[0].bytes.ptr, hist_len[seen]);
+    seen++;
+}
+int main(void) {
+    pk_sys_system_t sys;
+    assert(pk_sys_init(&sys, on_out, NULL) == FSA_OK);
+    uint8_t p6[6] = {10,11,12,13,14,15};
+    /* Emits loop(0..6), loop(6..12), out(12..18);
+     * drain loop1 -> hop emits out(18..24) & frees [0..6) so head=6;
+     * drain loop2 -> hop wraps out to [0..6) (tail=6 <= head=6) while out(12..18) & out(18..24) are still queued!
+     */
+    assert(pk_sys_send(&sys, 1, p6, 6) == FSA_OK);
+    assert(sys.bus_overflow == 0 && sys.bus_pool_used == 0U && sys.bus_pool_head == 0U && sys.bus_pool_tail == 0U);
+    assert(seen == 3 && hist_len[0] == 6U && hist_len[1] == 6U && hist_len[2] == 6U);
+    assert(memcmp(hist[0], p6, 6) == 0 && memcmp(hist[1], p6, 6) == 0 && memcmp(hist[2], p6, 6) == 0);
+    /* Second cycle after wrap reset */
+    p6[0] = 99;
+    assert(pk_sys_send(&sys, 2, p6, 6) == FSA_OK);
+    assert(sys.bus_overflow == 0 && sys.bus_pool_used == 0U && seen == 6);
+    assert(hist[3][0] == 99 && hist[4][0] == 99 && hist[5][0] == 99);
+    /* Triple 10B emit exceeds 28B bus_pool -> sets bus_overflow cleanly */
+    uint8_t p10[10];
+    memset(p10, 0x5A, sizeof(p10));
+    assert(pk_sys_send(&sys, 3, p10, 10) == FSA_OK);
+    assert(sys.bus_overflow == 1);
+    return 0;
+}
+''')
+            exe = root / 'drv'
+            _compile([
+                CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-Wsign-compare', '-Wtype-limits',
+                '-I', str(out), str(out / 'pn.c'), str(out / 'pk_sys.c'), str(drv), '-o', str(exe),
+            ])
+            subprocess.run([str(exe)], check=True, timeout=15)
+
 
 if __name__ == '__main__':
     unittest.main()

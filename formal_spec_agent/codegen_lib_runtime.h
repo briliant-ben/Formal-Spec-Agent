@@ -185,7 +185,7 @@ FSA_RT_DECL fsa_slice_t fsa_rt_p8(const fsa_rt_ctx_t *rt, int64_t n);
 FSA_RT_DECL fsa_slice_t fsa_rt_p16(const fsa_rt_ctx_t *rt, int64_t n);
 FSA_RT_DECL fsa_slice_t fsa_rt_p32(const fsa_rt_ctx_t *rt, int64_t n);
 FSA_RT_DECL int64_t fsa_rt_csum(const fsa_rt_ctx_t *rt, fsa_slice_t a);
-FSA_RT_DECL void fsa_rt_assign(const fsa_rt_ctx_t *rt, uint8_t *dst, uint16_t *dst_len, fsa_slice_t src);
+FSA_RT_DECL void fsa_rt_assign(const fsa_rt_ctx_t *rt, uint8_t *dst, uint16_t *dst_len, uint16_t cap, fsa_slice_t src);
 FSA_RT_DECL void fsa_rt_pe_bytes(const fsa_rt_ctx_t *rt, fsa_val_t *dst, fsa_slice_t bs, int has_cb);
 
 #if !defined(FSA_RUNTIME_SHARED) || defined(FSA_RUNTIME_IMPLEMENTATION)
@@ -533,8 +533,8 @@ FSA_RT_DEF int64_t fsa_rt_csum(const fsa_rt_ctx_t *rt, fsa_slice_t a) {
     return fsa_checksum16(a, rt->byte_cap, rt->err);
 }
 
-FSA_RT_DEF void fsa_rt_assign(const fsa_rt_ctx_t *rt, uint8_t *dst, uint16_t *dst_len, fsa_slice_t src) {
-    fsa_buf_assign(dst, dst_len, rt->byte_cap, src, rt->err);
+FSA_RT_DEF void fsa_rt_assign(const fsa_rt_ctx_t *rt, uint8_t *dst, uint16_t *dst_len, uint16_t cap, fsa_slice_t src) {
+    fsa_buf_assign(dst, dst_len, cap, src, rt->err);
 }
 
 FSA_RT_DEF void fsa_rt_pe_bytes(const fsa_rt_ctx_t *rt, fsa_val_t *dst, fsa_slice_t bs, int has_cb) {

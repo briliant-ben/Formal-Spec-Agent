@@ -136,7 +136,7 @@ def _partition_rules(rule_indices, constraints_by_rule, used_vars, min_leaf=4):
 
 
 def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DEFAULT_ARENA_CAP,
-           fast_dispatch=False, debug_names=False, shared_runtime=False):
+           fast_dispatch=False, debug_names=False, shared_runtime=False, byte_var_caps=None):
     """Render `(header_text, source_text, metadata)` for an admitted Protocol IR model."""
     admit(model)
     if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', prefix):
@@ -152,6 +152,31 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     variables = list(model['variables'])
     byte_vars = [n for n, v in model['variables'].items() if v['type'] == 'bytes']
     scalar_vars = [n for n, v in model['variables'].items() if v['type'] != 'bytes']
+    if byte_var_caps is not None:
+        if not isinstance(byte_var_caps, dict):
+            raise Unsupported('byte_var_caps must be a dict mapping byte var names to caps')
+        for k, v in byte_var_caps.items():
+            if k not in byte_vars:
+                raise Unsupported(f'Unknown byte variable in byte_var_caps: {k}')
+            if type(v) is not int or not (1 <= v <= byte_cap):
+                raise Unsupported(f'Invalid cap for byte variable {k}: {v} (must be 1..{byte_cap})')
+    bvar_caps = [
+        int(byte_var_caps[n]) if (byte_var_caps and n in byte_var_caps) else byte_cap
+        for n in byte_vars
+    ]
+    bvar_offs = []
+    _boff = 0
+    for _bc in bvar_caps:
+        bvar_offs.append(_boff)
+        _boff += _bc
+    bpool_bytes = _boff
+    packed_bpool = bool(byte_var_caps) and any(c < byte_cap for c in bvar_caps)
+
+    def _bvar_expr(m_ptr, bi):
+        if packed_bpool:
+            off = bvar_offs[bi]
+            return f'({m_ptr}->bpool + {PFX}_BVAR_OFF_{bi})' if off else f'{m_ptr}->bpool'
+        return f'{m_ptr}->bdata[{bi}]'
     events = list(model['events'])
     timers = list(model['timers'])
     messages = list(model['messages'])
@@ -301,7 +326,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 name = e['var']
                 if name in byte_vars:
                     bi = byte_vars.index(name)
-                    return f'fsa_slice_make(m->bdata[{bi}], m->blen[{bi}])'
+                    return f'fsa_slice_make({_bvar_expr("m", bi)}, m->blen[{bi}])'
                 return f'm->v[{scalar_vars.index(name)}]'
             if 'event' in e:
                 name = e['event']
@@ -542,7 +567,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 name = e['var']
                 if name in byte_vars:
                     bi = byte_vars.index(name)
-                    return f'fsa_slice_make(m->bdata[{bi}], m->blen[{bi}])'
+                    return f'fsa_slice_make({_bvar_expr("m", bi)}, m->blen[{bi}])'
                 return f'm->v[{scalar_vars.index(name)}]'
             if 'event' in e:
                 name = e['event']
@@ -957,7 +982,10 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     h.append(f'    int64_t v[{max(nsv, 1)}];')
     if nb > 0:
         h.append(f'    uint16_t blen[{nb}];')
-        h.append(f'    uint8_t bdata[{nb}][{PFX}_BYTE_CAP];')
+        if packed_bpool:
+            h.append(f'    uint8_t bpool[{max(bpool_bytes, 1)}];')
+        else:
+            h.append(f'    uint8_t bdata[{nb}][{PFX}_BYTE_CAP];')
     if nt > 0:
         h.append(f'    int64_t due[{nt}];')
         h.append(f'    uint8_t active[{nt}];')
@@ -965,6 +993,36 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         h.append(f'    {pfx}_text_pool_t texts;')
     h.append(f'}} {pfx}_machine_t;')
     h.append('')
+    if nb > 0:
+        if packed_bpool:
+            h.append(f'#define {PFX}_BYTE_POOL_BYTES {bpool_bytes}U')
+            for bi, (boff, bcp) in enumerate(zip(bvar_offs, bvar_caps)):
+                h.append(f'#define {PFX}_BVAR_OFF_{bi} {boff}U')
+                h.append(f'#define {PFX}_BVAR_CAP_{bi} {bcp}U')
+            off_list = ', '.join(f'{boff}U' for boff in bvar_offs)
+            cap_list = ', '.join(f'{bcp}U' for bcp in bvar_caps)
+            h.extend([
+                f'static inline uint8_t *{pfx}_bvar_ptr({pfx}_machine_t *m, int bi) {{',
+                f'    static const uint32_t offs[{nb}] = {{ {off_list} }};',
+                '    return m->bpool + offs[bi];',
+                '}',
+                f'static inline const uint8_t *{pfx}_bvar_cptr(const {pfx}_machine_t *m, int bi) {{',
+                f'    static const uint32_t offs[{nb}] = {{ {off_list} }};',
+                '    return m->bpool + offs[bi];',
+                '}',
+                f'static inline uint16_t {pfx}_bvar_cap(int bi) {{',
+                f'    static const uint16_t caps[{nb}] = {{ {cap_list} }};',
+                '    return caps[bi];',
+                '}',
+                '',
+            ])
+        else:
+            h.extend([
+                f'static inline uint8_t *{pfx}_bvar_ptr({pfx}_machine_t *m, int bi) {{ return m->bdata[bi]; }}',
+                f'static inline const uint8_t *{pfx}_bvar_cptr(const {pfx}_machine_t *m, int bi) {{ return m->bdata[bi]; }}',
+                f'static inline uint16_t {pfx}_bvar_cap(int bi) {{ (void)bi; return (uint16_t){PFX}_BYTE_CAP; }}',
+                '',
+            ])
     h.append(f'typedef void (*{pfx}_emit_fn)(void *ctx, int msg_id, const fsa_val_t *fields, int nfields);')
     h.append('')
     h.extend([
@@ -1154,12 +1212,13 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     for n in byte_vars:
         bi = byte_vars.index(n)
         init_bytes = model['variables'][n]['initial']
-        if len(init_bytes) > byte_cap:
-            raise Unsupported(f'Initial byte variable {n} exceeds byte_cap={byte_cap}')
+        bcap_i = bvar_caps[bi]
+        if len(init_bytes) > bcap_i:
+            raise Unsupported(f'Initial byte variable {n} exceeds byte_cap={bcap_i}')
         if init_bytes:
             raw = ','.join(str(x) for x in init_bytes)
             c.append(
-                f'    fsa_buf_assign(m->bdata[{bi}], &m->blen[{bi}], {PFX}_BYTE_CAP, '
+                f'    fsa_buf_assign({_bvar_expr("m", bi)}, &m->blen[{bi}], {bcap_i}U, '
                 f'fsa_slice_make((const uint8_t[]){{{raw}}}, {len(init_bytes)}U), &err);'
             )
     c.append('    if (err) return -err;')
@@ -1336,7 +1395,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                     ulines.extend(pre_t)
                     if name in byte_vars:
                         bi = byte_vars.index(name)
-                        ulines.append(f'        fsa_rt_assign(rt, m->bdata[{bi}], &m->blen[{bi}], {val_c});')
+                        ulines.append(f'        fsa_rt_assign(rt, {_bvar_expr("m", bi)}, &m->blen[{bi}], {bvar_caps[bi]}U, {val_c});')
                     else:
                         si = scalar_vars.index(name)
                         ulines.append(f'        m->v[{si}] = {val_c};')
@@ -1344,7 +1403,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 else:
                     if name in byte_vars:
                         bi = byte_vars.index(name)
-                        ulines.append(f'    fsa_rt_assign(rt, m->bdata[{bi}], &m->blen[{bi}], {val_c});')
+                        ulines.append(f'    fsa_rt_assign(rt, {_bvar_expr("m", bi)}, &m->blen[{bi}], {bvar_caps[bi]}U, {val_c});')
                     else:
                         si = scalar_vars.index(name)
                         ulines.append(f'    m->v[{si}] = {val_c};')
@@ -2048,6 +2107,8 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         'states': len(states),
         'scalar_vars': nsv,
         'byte_vars': nb,
+        'byte_var_caps': {n: bvar_caps[i] for i, n in enumerate(byte_vars)} if packed_bpool else None,
+        'byte_pool_bytes': bpool_bytes if packed_bpool else nb * byte_cap,
         'timers': nt,
         'rules': len(model['transitions']),
         'shared_helpers': live_helper_count + len(tmpl_defs),
@@ -2060,7 +2121,8 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
 
 
 def generate_lib(model_file, out, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP,
-                 arena_cap=DEFAULT_ARENA_CAP, fast_dispatch=False, debug_names=False):
+                 arena_cap=DEFAULT_ARENA_CAP, fast_dispatch=False, debug_names=False,
+                 byte_var_caps=None):
     """Generate `<prefix>.h`, `<prefix>.c`, `fsa_lib_runtime.h`, and `generation.json`."""
     model_file = Path(model_file).resolve()
     out = Path(out).resolve()
@@ -2072,6 +2134,7 @@ def generate_lib(model_file, out, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_C
     h_text, c_text, meta = render(
         m, prefix=prefix, byte_cap=byte_cap, arena_cap=arena_cap,
         fast_dispatch=fast_dispatch, debug_names=debug_names,
+        byte_var_caps=byte_var_caps,
     )
     if any(_sha256(p) != digest for p, digest in inputs.items()):
         raise ValueError('Input changed during codegen-lib')
