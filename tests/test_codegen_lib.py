@@ -610,14 +610,17 @@ int main(int argc, char **argv) {
                 byte_var_caps={'ip': 4, 'buf': 64},
             )
             self.assertEqual(meta['byte_pool_bytes'], 68)
-            self.assertIn('uint8_t bpool[68];', (packed_dir / 'pkd.h').read_text())
-            self.assertNotIn('bdata', (packed_dir / 'pkd.h').read_text())
+            pkd_h = (packed_dir / 'pkd.h').read_text()
+            self.assertIn('uint8_t bpool[PKD_BYTE_POOL_BYTES];', pkd_h)
+            self.assertIn('PKD_BVAR_BUF_CAP', pkd_h)
+            self.assertNotIn('bdata', pkd_h)
             drv = root / 'drv.c'
             drv.write_text('''#include <assert.h>
 #include <string.h>
 #include "upk.h"
 #include "pkd.h"
 int main(void) {
+    assert(PKD_BYTE_POOL_BYTES == 68U);
     assert(sizeof(pkd_machine_t) * 4U < sizeof(upk_machine_t));
     pkd_machine_t m;
     assert(pkd_init(&m) == FSA_OK);
@@ -648,6 +651,35 @@ int main(void) {
                 str(drv), str(unpacked_dir / 'upk.c'), str(packed_dir / 'pkd.c'), '-o', str(exe),
             ])
             subprocess.run([str(exe)], check=True, timeout=15)
+
+            # Verify config_header + macro override shrinks packed byte pool cleanly
+            ov_dir = root / 'override'
+            (root / 'cfg_ov.h').write_text('#define OV_BVAR_BUF_CAP 16U\n', encoding='utf-8')
+            codegen_lib.generate_lib(
+                mpath, ov_dir, prefix='ov', byte_cap=512,
+                byte_var_caps={'ip': 4, 'buf': 64}, config_header='cfg_ov.h',
+            )
+            ov_drv = root / 'ov_drv.c'
+            ov_drv.write_text('''#include <assert.h>
+#include "ov.h"
+int main(void) {
+    assert(OV_BYTE_POOL_BYTES == 20U);
+    assert(ov_bvar_cap(OV_BVAR_BUF) == 16U);
+    ov_machine_t m;
+    assert(ov_init(&m) == FSA_OK);
+    uint8_t b20[20] = {0};
+    fsa_val_t a1 = fsa_val_bytes(b20, 20);
+    assert(ov_step(&m, 1, OV_EV_SET_BUF, &a1, 1, NULL, NULL, NULL) == -FSA_ERR_BYTE_CAP);
+    return 0;
+}
+''')
+            ov_exe = root / 'ov_drv'
+            _compile([
+                CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-Wsign-compare', '-Wtype-limits',
+                '-I', str(root), '-I', str(ov_dir),
+                str(ov_drv), str(ov_dir / 'ov.c'), '-o', str(ov_exe),
+            ])
+            subprocess.run([str(ov_exe)], check=True, timeout=15)
 
 
 if __name__ == '__main__':

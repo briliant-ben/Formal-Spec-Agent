@@ -489,6 +489,211 @@ int main(void) {
             ])
             subprocess.run([str(exe)], check=True, timeout=15)
 
+    def test_compile_time_profiles_and_optional_module_switches(self):
+        opt_mod = {
+            'ir_version': '0.6',
+            'semantics': 'flat-efsm-atomic-ordered-v1',
+            'protocol': 'opt-mod',
+            'scope': {'terminal_states': []},
+            'states': ['IDLE', 'BUSY'],
+            'initial_state': 'IDLE',
+            'requirements': {'OM': {'source': 'mem', 'interpretation': 'ok'}},
+            'variables': {'cnt': {'type': 'int', 'initial': 0}},
+            'events': {
+                'ping': {'origin': 'network', 'fields': {'x': 'int'}},
+                'tmr': {'origin': 'timer', 'fields': {}},
+            },
+            'messages': {'pong': {'fields': {'x': 'int'}}},
+            'timers': {'t0': {'event': 'tmr'}},
+            'transitions': [
+                {
+                    'id': 'OM.PING',
+                    'from': 'IDLE',
+                    'to': 'IDLE',
+                    'event': 'ping',
+                    'guard': True,
+                    'actions': [
+                        {'set': {'var': 'cnt', 'value': {'op': 'add', 'args': [{'var': 'cnt'}, 1]}}},
+                        {'emit': {'message': 'pong', 'fields': {'x': {'event': 'x'}}}},
+                    ],
+                    'requirements': ['OM'],
+                },
+                {
+                    'id': 'OM.TMR',
+                    'from': 'IDLE',
+                    'to': 'IDLE',
+                    'event': 'tmr',
+                    'guard': True,
+                    'actions': [],
+                    'requirements': ['OM'],
+                },
+            ],
+            'invariants': [{'id': 'OK', 'assert': True, 'requirements': ['OM']}],
+        }
+        core_mod = {
+            'ir_version': '0.6',
+            'semantics': 'flat-efsm-atomic-ordered-v1',
+            'protocol': 'core-mod',
+            'scope': {'terminal_states': []},
+            'states': ['READY'],
+            'initial_state': 'READY',
+            'requirements': {'CM': {'source': 'mem', 'interpretation': 'ok'}},
+            'variables': {'buf': {'type': 'bytes', 'initial': []}},
+            'events': {
+                'in_ev': {'origin': 'application', 'fields': {'x': 'int', 'p': 'bytes'}},
+                'done': {'origin': 'network', 'fields': {'x': 'int'}},
+            },
+            'messages': {
+                'route_opt': {'fields': {'x': 'int'}},
+                'missed': {'fields': {'x': 'int'}},
+            },
+            'timers': {},
+            'transitions': [
+                {
+                    'id': 'CM.IN',
+                    'from': 'READY',
+                    'to': 'READY',
+                    'event': 'in_ev',
+                    'guard': True,
+                    'actions': [
+                        {'set': {'var': 'buf', 'value': {'event': 'p'}}},
+                        {'emit': {'message': 'route_opt', 'fields': {'x': {'event': 'x'}}}},
+                    ],
+                    'requirements': ['CM'],
+                },
+                {
+                    'id': 'CM.DONE',
+                    'from': 'READY',
+                    'to': 'READY',
+                    'event': 'done',
+                    'guard': True,
+                    'actions': [],
+                    'requirements': ['CM'],
+                },
+            ],
+            'invariants': [{'id': 'OK', 'assert': True, 'requirements': ['CM']}],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'opt.json').write_text(json.dumps(opt_mod), encoding='utf-8')
+            (root / 'core.json').write_text(json.dumps(core_mod), encoding='utf-8')
+            (root / 'cfg.h').write_text(
+                '#ifdef SMALL_PROFILE\n'
+                '#define SW_SYS_ENABLE_OPT 0\n'
+                '#define SW_SYS_CAP_CORE 2\n'
+                '#define FSA_CORE_BVAR_BUF_CAP 32U\n'
+                '#define SW_SYS_BUS_POOL_BYTES 128U\n'
+                '#define SW_SYS_SHARED_ARENA_CAP 1024U\n'
+                '#endif\n',
+                encoding='utf-8',
+            )
+            recipe = {
+                'schema': 'fsa-system-v1',
+                'system_name': 'sw_sys',
+                'config_header': 'cfg.h',
+                'bus_queue_cap': 8,
+                'bus_pool_bytes': 1024,
+                'modules': {
+                    'core': {
+                        'model': 'core.json',
+                        'prefix': 'fsa_core',
+                        'capacity': 8,
+                        'byte_cap': 512,
+                        'arena_cap': 4096,
+                        'byte_var_caps': {'buf': 256},
+                    },
+                    'opt': {
+                        'model': 'opt.json',
+                        'prefix': 'fsa_opt',
+                        'capacity': 4,
+                        'byte_cap': 64,
+                        'arena_cap': 1024,
+                        'optional': True,
+                        'free_state': 'IDLE',
+                    },
+                },
+                'host_outputs': ['OUT_PONG', 'OUT_MISS'],
+                'routes': {
+                    'core.route_opt': {
+                        'kind': 'match',
+                        'target': 'opt',
+                        'in_states': ['IDLE'],
+                        'event': 'ping',
+                        'args': [{'from_field': 'x'}],
+                        'on_miss': {'kind': 'host_out', 'out_id': 'OUT_MISS'},
+                    },
+                    'core.missed': {'kind': 'host_out', 'out_id': 'OUT_MISS'},
+                    'opt.pong': {'kind': 'host_out', 'out_id': 'OUT_PONG'},
+                },
+                'entrypoints': [
+                    {
+                        'name': 'send',
+                        'target': 'core',
+                        'slot_mode': 'slot_arg',
+                        'event': 'in_ev',
+                        'params': [{'name': 'x', 'type': 'int'}, {'name': 'p', 'type': 'bytes'}],
+                        'is_api': True,
+                    },
+                    {
+                        'name': 'ping_opt',
+                        'target': 'opt',
+                        'slot_mode': 'slot_arg',
+                        'event': 'ping',
+                        'params': [{'name': 'x', 'type': 'int'}],
+                        'is_api': True,
+                    },
+                ],
+            }
+            rpath = root / 'recipe.json'
+            rpath.write_text(json.dumps(recipe), encoding='utf-8')
+            out = root / 'gen'
+            system_codegen.generate_system(rpath, out)
+
+            probe = root / 'probe.c'
+            probe.write_text('''#include <assert.h>
+#include <stdio.h>
+#include "sw_sys.h"
+static int pongs = 0, misses = 0;
+static void on_out(void *ctx, int out_id, uint16_t slot, const fsa_val_t *f, int nf) {
+    (void)ctx; (void)slot; (void)f; (void)nf;
+    if (out_id == SW_SYS_OUT_OUT_PONG) pongs++;
+    if (out_id == SW_SYS_OUT_OUT_MISS) misses++;
+}
+int main(void) {
+    sw_sys_system_t sys;
+    assert(sw_sys_init(&sys, on_out, NULL) == FSA_OK);
+    uint8_t data[4] = {1,2,3,4};
+    assert(sw_sys_send(&sys, 1, 0, 42, data, 4) == FSA_OK);
+#if SW_SYS_ENABLE_OPT
+    assert(pongs == 1 && misses == 0);
+    assert(sw_sys_ping_opt(&sys, 2, 0, 7) == FSA_OK);
+    assert(pongs == 2);
+#else
+    assert(pongs == 0 && misses == 1);
+    assert(sw_sys_ping_opt(&sys, 2, 0, 7) == -FSA_ERR_UNCOVERED);
+    assert(sw_sys_alloc_opt(&sys) == -1);
+    assert(sw_sys_get_opt_state(&sys, 0) == -1);
+    assert(sizeof(sw_sys_system_t) < 6000U);
+#endif
+    printf("%zu\\n", sizeof(sw_sys_system_t));
+    return 0;
+}
+''', encoding='utf-8')
+            exe_std = root / 'std'
+            exe_tiny = root / 'tiny'
+            srcs = [str(out / 'fsa_core.c'), str(out / 'fsa_opt.c'), str(out / 'sw_sys.c'), str(probe)]
+            _compile([
+                CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-Wsign-compare', '-Wtype-limits',
+                '-I', str(root), '-I', str(out), *srcs, '-o', str(exe_std),
+            ])
+            _compile([
+                CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-Wsign-compare', '-Wtype-limits',
+                '-DSMALL_PROFILE', '-I', str(root), '-I', str(out), *srcs, '-o', str(exe_tiny),
+            ])
+            sz_std = int(subprocess.run([str(exe_std)], capture_output=True, text=True, check=True).stdout.strip())
+            sz_tiny = int(subprocess.run([str(exe_tiny)], capture_output=True, text=True, check=True).stdout.strip())
+            self.assertLess(sz_tiny * 2, sz_std)
+
 
 if __name__ == '__main__':
     unittest.main()
