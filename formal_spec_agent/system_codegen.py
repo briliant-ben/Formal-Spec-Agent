@@ -643,6 +643,8 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
                 conds.append(f'(it->fields[{fidx}].i64 == {integer(int(w["int"]))})')
             elif 'bool' in w:
                 conds.append(f'(it->fields[{fidx}].i64 == {1 if w["bool"] else 0})')
+            elif 'bytes_len' in w:
+                conds.append(f'(it->fields[{fidx}].bytes.len == {int(w["bytes_len"])}U)')
             else:
                 raise ValueError(f'Unsupported when_field_eq: {w}')
         c.append(f'{indent}if (!({" && ".join(conds)})) {fail_stmt}')

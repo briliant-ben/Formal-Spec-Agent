@@ -694,6 +694,105 @@ int main(void) {
             sz_tiny = int(subprocess.run([str(exe_tiny)], capture_output=True, text=True, check=True).stdout.strip())
             self.assertLess(sz_tiny * 2, sz_std)
 
+    def test_bytes_len_dual_route_with_optional_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            b = B
+            m_src = {
+                'ir_version': '0.6', 'semantics': 'flat-efsm-atomic-ordered-v1',
+                'protocol': 'src-mod', 'scope': {'terminal_states': []},
+                'states': ['IDLE'], 'initial_state': 'IDLE',
+                'requirements': {'R': {'source': 's.md#r', 'interpretation': 'src'}},
+                'variables': {},
+                'events': {'go': {'origin': 'application', 'fields': {'addr': 'bytes'}}},
+                'messages': {'tx': {'fields': {'addr': 'bytes'}}},
+                'timers': {},
+                'transitions': [
+                    b.rule('SRC.GO', 'IDLE', 'IDLE', 'go', True,
+                           [b.act_emit('tx', addr=b.ev('addr'))], ['R']),
+                ],
+                'invariants': [b.inv('OK', True, ['R'])],
+            }
+            m_dst = {
+                'ir_version': '0.6', 'semantics': 'flat-efsm-atomic-ordered-v1',
+                'protocol': 'dst-mod', 'scope': {'terminal_states': []},
+                'states': ['IDLE'], 'initial_state': 'IDLE',
+                'requirements': {'R': {'source': 's.md#r', 'interpretation': 'dst'}},
+                'variables': {'cnt': {'type': 'int', 'initial': 0}},
+                'events': {'rx': {'origin': 'application', 'fields': {'addr': 'bytes'}}},
+                'messages': {'done': {'fields': {'len': 'int'}}},
+                'timers': {},
+                'transitions': [
+                    b.rule('DST.RX', 'IDLE', 'IDLE', 'rx', True,
+                           [b.act_set('cnt', b.add_(b.var('cnt'), 1)),
+                            b.act_emit('done', len=b.b_len(b.ev('addr')))], ['R']),
+                ],
+                'invariants': [b.inv('OK', True, ['R'])],
+            }
+            (root / 'src.json').write_text(json.dumps(m_src), encoding='utf-8')
+            (root / 'dst.json').write_text(json.dumps(m_dst), encoding='utf-8')
+            recipe = {
+                'schema': 'fsa-system-v1',
+                'system_name': 'dual_len',
+                'bus_queue_cap': 8,
+                'bus_byte_cap': 64,
+                'modules': {
+                    'src': {'model': 'src.json', 'prefix': 'fsa_src', 'capacity': 1, 'byte_cap': 64, 'arena_cap': 512},
+                    'v4': {'model': 'dst.json', 'prefix': 'fsa_v4', 'capacity': 1, 'byte_cap': 64, 'arena_cap': 512},
+                    'v6': {'model': 'dst.json', 'prefix': 'fsa_v6', 'capacity': 1, 'optional': True, 'byte_cap': 64, 'arena_cap': 512},
+                },
+                'host_outputs': ['OUT_V4', 'OUT_V6'],
+                'routes': {
+                    'src.tx': [
+                        {'kind': 'singleton', 'target': 'v4', 'when_field_eq': [{'field': 'addr', 'bytes_len': 4}],
+                         'event': 'rx', 'args': [{'from_field': 'addr'}]},
+                        {'kind': 'singleton', 'target': 'v6', 'when_field_eq': [{'field': 'addr', 'bytes_len': 16}],
+                         'event': 'rx', 'args': [{'from_field': 'addr'}]},
+                    ],
+                    'v4.done': {'kind': 'host_out', 'out_id': 'OUT_V4'},
+                    'v6.done': {'kind': 'host_out', 'out_id': 'OUT_V6'},
+                },
+                'entrypoints': [
+                    {'name': 'go', 'target': 'src', 'slot_mode': 'singleton', 'event': 'go',
+                     'params': [{'name': 'addr', 'type': 'bytes'}], 'is_api': True},
+                ],
+            }
+            (root / 'recipe.json').write_text(json.dumps(recipe), encoding='utf-8')
+            out = root / 'gen'
+            system_codegen.generate_system(root / 'recipe.json', out)
+            probe = root / 'probe.c'
+            probe.write_text('''#include <assert.h>
+#include "dual_len.h"
+static int v4_hits = 0, v6_hits = 0;
+static void on_out(void *ctx, int out_id, uint16_t slot, const fsa_val_t *f, int nf) {
+    (void)ctx; (void)slot; (void)f; (void)nf;
+    if (out_id == DUAL_LEN_OUT_OUT_V4) v4_hits++;
+    if (out_id == DUAL_LEN_OUT_OUT_V6) v6_hits++;
+}
+int main(void) {
+    dual_len_system_t sys;
+    assert(dual_len_init(&sys, on_out, NULL) == FSA_OK);
+    uint8_t a4[4] = {10, 0, 0, 1};
+    uint8_t a16[16] = {0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    assert(dual_len_go(&sys, 1, a4, 4U) == FSA_OK);
+    assert(dual_len_go(&sys, 2, a16, 16U) == FSA_OK);
+#if DUAL_LEN_ENABLE_V6
+    assert(v4_hits == 1 && v6_hits == 1);
+#else
+    assert(v4_hits == 1 && v6_hits == 0);
+#endif
+    return 0;
+}
+''', encoding='utf-8')
+            srcs_all = [str(out / 'fsa_src.c'), str(out / 'fsa_v4.c'), str(out / 'fsa_v6.c'), str(out / 'dual_len.c'), str(probe)]
+            srcs_no6 = [str(out / 'fsa_src.c'), str(out / 'fsa_v4.c'), str(out / 'dual_len.c'), str(probe)]
+            exe_on = root / 'on'
+            exe_off = root / 'off'
+            _compile([CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-I', str(out), *srcs_all, '-o', str(exe_on)])
+            _compile([CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-DDUAL_LEN_ENABLE_V6=0', '-I', str(out), *srcs_no6, '-o', str(exe_off)])
+            subprocess.run([str(exe_on)], check=True)
+            subprocess.run([str(exe_off)], check=True)
+
 
 if __name__ == '__main__':
     unittest.main()
