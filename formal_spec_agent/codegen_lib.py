@@ -577,6 +577,22 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 m16 = match_u16be_raw(e)
                 if m16 is not None:
                     return f'fsa_rt_u16be(rt, {render_expr(m16[0], event)}, {render_expr(m16[1], event)})'
+            if op in ('add', 'sub', 'mul'):
+                c0 = _fold_eval_const(e['args'][0], byte_cap)
+                c1 = _fold_eval_const(e['args'][1], byte_cap)
+                if op == 'add':
+                    if type(c0) is int and c0 == 0:
+                        return render_expr(e['args'][1], event)
+                    if type(c1) is int and c1 == 0:
+                        return render_expr(e['args'][0], event)
+                elif op == 'sub':
+                    if type(c1) is int and c1 == 0:
+                        return render_expr(e['args'][0], event)
+                elif op == 'mul':
+                    if type(c0) is int and c0 == 1:
+                        return render_expr(e['args'][1], event)
+                    if type(c1) is int and c1 == 1:
+                        return render_expr(e['args'][0], event)
             if op == 'bytes_at_or_zero':
                 mpa = _match_pack_at_raw(e, byte_cap)
                 if mpa is not None:
@@ -660,7 +676,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         for inv in model['invariants']:
             render_expr(inv['assert'], None)
 
-        min_expr_len = 64
+        min_expr_len = 48
         planning = False
         candidates = sorted((k for k, n in counts.items() if n >= 2),
                             key=lambda k: (ast_sizes[k], k))
@@ -669,12 +685,18 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             if ast_sizes[k] < 3:
                 continue
             body_after_sub = expand(e, ev)
-            if len(body_after_sub) >= min_expr_len or (counts[k] >= 3 and len(body_after_sub) >= 44):
+            if len(body_after_sub) >= min_expr_len or (counts[k] >= 3 and len(body_after_sub) >= 32):
                 shared[k] = f'{pfx}_expr_{len(shared)}'
                 shared_bodies[k] = body_after_sub
-        return render_expr, shared, shared_bodies
 
-    exp, shared_helpers, shared_bodies = exp_builder()
+        def ast_helper_for(e, event):
+            if not (isinstance(e, dict) and 'op' in e):
+                return None
+            return shared.get(expr_keys.get((id(e), event)))
+
+        return render_expr, shared, shared_bodies, ast_helper_for
+
+    exp, shared_helpers, shared_bodies, ast_to_helper = exp_builder()
 
     # Anti-unification template outliner for large strict expression skeletons (e.g. packet framing)
     def build_templates():
@@ -840,6 +862,22 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 if m16 is not None:
                     ch = (build_ctree(m16[0], event), build_ctree(m16[1], event))
                     return ('int64_t', 'u16be', ch, apply_strict_op('u16be', [ch[0][3], ch[1][3]]), 1 + ch[0][4] + ch[1][4], e, event)
+            if op in ('add', 'sub', 'mul'):
+                c0 = _fold_eval_const(e['args'][0], byte_cap)
+                c1 = _fold_eval_const(e['args'][1], byte_cap)
+                if op == 'add':
+                    if type(c0) is int and c0 == 0:
+                        return build_ctree(e['args'][1], event)
+                    if type(c1) is int and c1 == 0:
+                        return build_ctree(e['args'][0], event)
+                elif op == 'sub':
+                    if type(c1) is int and c1 == 0:
+                        return build_ctree(e['args'][0], event)
+                elif op == 'mul':
+                    if type(c0) is int and c0 == 1:
+                        return build_ctree(e['args'][1], event)
+                    if type(c1) is int and c1 == 1:
+                        return build_ctree(e['args'][0], event)
             if op == 'bytes_at_or_zero':
                 mpa = _match_pack_at_raw(e, byte_cap)
                 if mpa is not None:
@@ -864,10 +902,15 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
 
         def ctree_to_ttree(ct):
             # TTree: (ctype, op_tag, children_tuple, c_str, depth)
+            if ct[5] is not None:
+                hname = ast_to_helper(ct[5], ct[6])
+                if hname is not None:
+                    return (ct[0], 'leaf', (), f'{hname}(m, ev, rt)', 1)
             if ct[1] == 'leaf' or not ct[2]:
                 return (ct[0], 'leaf', (), ct[3], 1)
             ch = tuple(ctree_to_ttree(x) for x in ct[2])
-            return (ct[0], ct[1], ch, ct[3], 1 + max(x[4] for x in ch))
+            ec_s = apply_strict_op(ct[1], [x[3] for x in ch]) if not ct[1].startswith('emit:') else ct[3]
+            return (ct[0], ct[1], ch, ec_s, 1 + max(x[4] for x in ch))
 
         def cse_ttree_roots(roots):
             total_cnt = Counter()
@@ -1027,7 +1070,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 if j in used_eidx or emit_occ[j][1][1] != tr_i[1]:
                     continue
                 _, fnodes, pspecs = lgg_group([tr_i, emit_occ[j][1]])
-                if fnodes >= 6 and len(pspecs) <= 18:
+                if fnodes >= 6 and len(pspecs) <= 12:
                     compat.append((fnodes, -len(pspecs), j))
             if not compat:
                 continue
@@ -1037,7 +1080,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             for _, _, j in compat:
                 cand_trees = [emit_occ[idx][1] for idx in cluster_indices + [j]]
                 b_tt, fnodes, pspecs = lgg_group(cand_trees)
-                if fnodes >= 6 and len(pspecs) <= 18:
+                if fnodes >= 6 and len(pspecs) <= 12:
                     cluster_indices.append(j)
                     cur_tt, cur_pspecs = b_tt, pspecs
             if len(cluster_indices) < 2 or cur_tt is None:
@@ -1078,11 +1121,12 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                             occ.append(((id(val_e), ev), tr))
 
         seen_occ = set()
-        uniq_occ = []
+        by_exact = defaultdict(list)
         for okey, tr in occ:
             if okey not in seen_occ:
                 seen_occ.add(okey)
-                uniq_occ.append((okey, tr))
+                by_exact[tr[3]].append((okey, tr))
+        uniq_occ = [(lst[0][0], lst[0][1]) for lst in by_exact.values()]
         uniq_occ.sort(key=lambda item: (-item[1][4], item[1][3]))
 
         used_idx = set()
@@ -1096,7 +1140,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 if j in used_idx or uniq_occ[j][1][0] != tr_i[0]:
                     continue
                 _, fnodes, pspecs = lgg_group([tr_i, uniq_occ[j][1]])
-                if fnodes >= 10 and len(pspecs) <= 18:
+                if fnodes >= 10 and 1 <= len(pspecs) <= 12:
                     compat.append((fnodes, -len(pspecs), j))
             if not compat:
                 continue
@@ -1106,12 +1150,13 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             for _, _, j in compat:
                 cand_trees = [uniq_occ[idx][1] for idx in cluster_indices + [j]]
                 b_tt, fnodes, pspecs = lgg_group(cand_trees)
-                if fnodes >= 10 and len(pspecs) <= 18:
+                if fnodes >= 10 and 1 <= len(pspecs) <= 12:
                     cluster_indices.append(j)
                     cur_tt, cur_pspecs = b_tt, pspecs
             if len(cluster_indices) < 2 or cur_tt is None:
                 continue
-            if (len(cluster_indices) - 1) * len(cur_tt[3]) < 180:
+            tot_occ = sum(len(by_exact[uniq_occ[idx][1][3]]) for idx in cluster_indices)
+            if (tot_occ - 1) * len(cur_tt[3]) < 180:
                 continue
             tname = f'{pfx}_tmpl_{len(tmpl_defs)}'
             param_types = [ps[0] for ps in cur_pspecs]
@@ -1119,9 +1164,9 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             tmpl_defs.append((tname, tr_i[0], param_types, cse_decls, b_strs[0]))
             for pos_k, idx in enumerate(cluster_indices):
                 used_idx.add(idx)
-                ok_k = uniq_occ[idx][0]
                 arg_nodes = [ps[1][pos_k] for ps in cur_pspecs]
-                tmpl_calls[ok_k] = (tname, param_types, arg_nodes)
+                for ok_k, _ in by_exact[uniq_occ[idx][1][3]]:
+                    tmpl_calls[ok_k] = (tname, param_types, arg_nodes)
         return tmpl_defs, tmpl_calls, etmpl_defs, etmpl_calls
 
     tmpl_defs, tmpl_calls, etmpl_defs, etmpl_calls = build_templates()
@@ -1638,6 +1683,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         ev = r['event']
         rule_emits = sum(1 for a in r['actions'] if next(iter(a)) in ('emit', 'emit_if'))
         units = []
+        dirty_set_rt = False
         for act in r['actions']:
             k, p = next(iter(act.items()))
             ulines = []
@@ -1746,8 +1792,16 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                     ulines.append(f'    if ({exp(p["when"], ev)}) m->active[{ti}] = 0U;')
                 else:
                     ulines.append(f'    m->active[{ti}] = 0U;')
-            if any(re.search(r'\b(?:rt|ec)\b', ln) for ln in ulines):
-                ulines.append('    if (*rt->err) return 0;')
+            has_rt_ec = any(re.search(r'\b(?:rt|ec)\b', ln) for ln in ulines)
+            if k == 'set':
+                if has_rt_ec:
+                    dirty_set_rt = True
+            else:
+                if dirty_set_rt:
+                    ulines.insert(0, '    if (*rt->err) return 0;')
+                    dirty_set_rt = False
+                if has_rt_ec:
+                    ulines.append('    if (*rt->err) return 0;')
             zidx = None
             if k == 'set' and not pre_t and name not in byte_vars and val_c in ('0', 'INT64_C(0)') and si < 256:
                 zidx = si
