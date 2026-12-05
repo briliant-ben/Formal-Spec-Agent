@@ -815,6 +815,13 @@ int main(void) {
                 '-I', str(root / 'fast'), str(drv), str(root / 'fast' / 'c0_fast.c'), '-o', str(exe),
             ])
             subprocess.run([str(exe)], check=True, timeout=15)
+            exe_compact = root / 'drv_compact'
+            _compile([
+                CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-Wsign-compare', '-Wtype-limits',
+                '-DFSA_RUNTIME_COMPACT_OVF=1', '-Os',
+                '-I', str(root / 'fast'), str(drv), str(root / 'fast' / 'c0_fast.c'), '-o', str(exe_compact),
+            ])
+            subprocess.run([str(exe_compact)], check=True, timeout=15)
 
 
 if __name__ == '__main__':

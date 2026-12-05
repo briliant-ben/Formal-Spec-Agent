@@ -172,8 +172,17 @@ FSA_RT_DECL int fsa_norm_event_args(
     int event, int num_events, const uint8_t *ev_origin, const int *ev_nfields,
     const uint8_t *ev_kinds_flat, int kinds_stride,
     const fsa_val_t *args, int nargs, uint16_t byte_cap, fsa_val_t *ev_norm);
+#ifndef FSA_RT_INLINE_OVF
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(FSA_RUNTIME_COMPACT_OVF) && \
+    (defined(__LP64__) || defined(_WIN64) || (defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ >= 8))
+#define FSA_RT_INLINE_OVF 1
+#else
+#define FSA_RT_INLINE_OVF 0
+#endif
+#endif
+
+#if FSA_RT_INLINE_OVF
 FSA_RT_DECL int64_t fsa_rt_ovf_slow(const fsa_rt_ctx_t *rt);
-#if defined(__GNUC__) || defined(__clang__)
 static inline int64_t fsa_rt_add(const fsa_rt_ctx_t *rt, int64_t a, int64_t b) {
     int64_t out = 0;
     return __builtin_add_overflow(a, b, &out) ? fsa_rt_ovf_slow(rt) : out;
@@ -499,12 +508,12 @@ FSA_RT_DEF int fsa_norm_event_args(
     return FSA_OK;
 }
 
+#if FSA_RT_INLINE_OVF
 FSA_RT_DEF int64_t fsa_rt_ovf_slow(const fsa_rt_ctx_t *rt) {
     if (!*rt->err) *rt->err = FSA_ERR_OVERFLOW;
     return 0;
 }
-
-#if !(defined(__GNUC__) || defined(__clang__))
+#else
 FSA_RT_DEF int64_t fsa_rt_add(const fsa_rt_ctx_t *rt, int64_t a, int64_t b) {
     return fsa_add(a, b, rt->err);
 }
