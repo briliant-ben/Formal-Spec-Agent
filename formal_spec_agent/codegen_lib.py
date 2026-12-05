@@ -254,6 +254,59 @@ def _partition_rules(rule_indices, constraints_by_rule, used_vars, min_leaf=4):
     return ('switch', best_var, cases, default_node)
 
 
+_OVF_FREE_LIM = (1 << 62)
+
+
+def _expr_int_bounds(e):
+    """Return conservative unconditional `(lo, hi)` bounds within `[-2^62, 2^62]`, or None."""
+    if type(e) is bool:
+        return (0, 1)
+    if type(e) is int:
+        return (e, e) if -_OVF_FREE_LIM <= e <= _OVF_FREE_LIM else None
+    if not isinstance(e, dict):
+        return None
+    if 'seq' in e:
+        return (0, 0xFFFFFFFF)
+    if 'op' not in e:
+        return None
+    op = e['op']
+    args = e['args']
+    if op in ('bytes_length', 'bytes_internet_checksum16'):
+        return (0, 65535)
+    if op == 'bytes_at_or_zero':
+        return (0, 255)
+    if op in ('seq_distance', 'seq_add'):
+        return (0, 0xFFFFFFFF)
+    if op in ('eq', 'ne', 'le', 'ge', 'and', 'or', 'not', 'implies', 'seq_lt', 'seq_le', 'seq_comparable'):
+        return (0, 1)
+    bs = [_expr_int_bounds(a) for a in args]
+    if op == 'min':
+        if bs[0] is not None and bs[1] is not None:
+            return (min(bs[0][0], bs[1][0]), min(bs[0][1], bs[1][1]))
+        return None
+    if op == 'ite':
+        if bs[1] is not None and bs[2] is not None:
+            return (min(bs[1][0], bs[2][0]), max(bs[1][1], bs[2][1]))
+        return None
+    if op == 'add' and bs[0] is not None and bs[1] is not None:
+        lo, hi = bs[0][0] + bs[1][0], bs[0][1] + bs[1][1]
+        if -_OVF_FREE_LIM <= lo and hi <= _OVF_FREE_LIM:
+            return (lo, hi)
+        return None
+    if op == 'sub' and bs[0] is not None and bs[1] is not None:
+        lo, hi = bs[0][0] - bs[1][1], bs[0][1] - bs[1][0]
+        if -_OVF_FREE_LIM <= lo and hi <= _OVF_FREE_LIM:
+            return (lo, hi)
+        return None
+    if op == 'mul' and bs[0] is not None and bs[1] is not None:
+        ps = (bs[0][0] * bs[1][0], bs[0][0] * bs[1][1], bs[0][1] * bs[1][0], bs[0][1] * bs[1][1])
+        lo, hi = min(ps), max(ps)
+        if -_OVF_FREE_LIM <= lo and hi <= _OVF_FREE_LIM:
+            return (lo, hi)
+        return None
+    return None
+
+
 def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DEFAULT_ARENA_CAP,
            fast_dispatch=False, debug_names=False, shared_runtime=False, byte_var_caps=None,
            config_header=None):
@@ -569,6 +622,9 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 return f'fsa_seq_dist({args[0]}, {args[1]})'
             if op == 'min':
                 return f'fsa_min({args[0]}, {args[1]})'
+            if _expr_int_bounds(e) is not None:
+                op_ch = {'add': '+', 'sub': '-', 'mul': '*'}[op]
+                return f'({args[0]} {op_ch} {args[1]})'
             return {'add': 'fsa_rt_add', 'sub': 'fsa_rt_sub', 'mul': 'fsa_rt_mul'}[op] + f'(rt, {args[0]}, {args[1]})'
 
         def render_expr(e, event=None):
@@ -721,6 +777,9 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 return f'fsa_seq_dist({args_c[0]}, {args_c[1]})'
             if op_tag == 'min':
                 return f'fsa_min({args_c[0]}, {args_c[1]})'
+            if op_tag in ('add_nf', 'sub_nf', 'mul_nf'):
+                op_ch = {'add_nf': '+', 'sub_nf': '-', 'mul_nf': '*'}[op_tag]
+                return f'({args_c[0]} {op_ch} {args_c[1]})'
             return {'add': 'fsa_rt_add', 'sub': 'fsa_rt_sub', 'mul': 'fsa_rt_mul'}[op_tag] + f'(rt, {args_c[0]}, {args_c[1]})'
 
         def plain_leaf_c(e, event):
@@ -791,6 +850,8 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             op_tag = op
             if op in ('eq', 'ne') and ch[0][0] == 'fsa_slice_t':
                 op_tag = 'bytes_eq' if op == 'eq' else 'bytes_ne'
+            elif op in ('add', 'sub', 'mul') and _expr_int_bounds(e) is not None:
+                op_tag = f'{op}_nf'
             ctype = 'fsa_slice_t' if infer(e, model, event) == 'bytes' else 'int64_t'
             ec = apply_strict_op(op_tag, [x[3] for x in ch])
             return (ctype, op_tag, ch, ec, 1 + sum(x[4] for x in ch), e, event)
@@ -966,7 +1027,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 if j in used_eidx or emit_occ[j][1][1] != tr_i[1]:
                     continue
                 _, fnodes, pspecs = lgg_group([tr_i, emit_occ[j][1]])
-                if fnodes >= 6 and len(pspecs) <= 14:
+                if fnodes >= 6 and len(pspecs) <= 18:
                     compat.append((fnodes, -len(pspecs), j))
             if not compat:
                 continue
@@ -976,7 +1037,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             for _, _, j in compat:
                 cand_trees = [emit_occ[idx][1] for idx in cluster_indices + [j]]
                 b_tt, fnodes, pspecs = lgg_group(cand_trees)
-                if fnodes >= 6 and len(pspecs) <= 14:
+                if fnodes >= 6 and len(pspecs) <= 18:
                     cluster_indices.append(j)
                     cur_tt, cur_pspecs = b_tt, pspecs
             if len(cluster_indices) < 2 or cur_tt is None:
@@ -1035,7 +1096,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 if j in used_idx or uniq_occ[j][1][0] != tr_i[0]:
                     continue
                 _, fnodes, pspecs = lgg_group([tr_i, uniq_occ[j][1]])
-                if fnodes >= 10 and len(pspecs) <= 14:
+                if fnodes >= 10 and len(pspecs) <= 18:
                     compat.append((fnodes, -len(pspecs), j))
             if not compat:
                 continue
@@ -1045,7 +1106,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             for _, _, j in compat:
                 cand_trees = [uniq_occ[idx][1] for idx in cluster_indices + [j]]
                 b_tt, fnodes, pspecs = lgg_group(cand_trees)
-                if fnodes >= 10 and len(pspecs) <= 14:
+                if fnodes >= 10 and len(pspecs) <= 18:
                     cluster_indices.append(j)
                     cur_tt, cur_pspecs = b_tt, pspecs
             if len(cluster_indices) < 2 or cur_tt is None:
@@ -1390,7 +1451,9 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     c.append('    (void)rt;')
     if strings:
         c.append(f'    (void){pfx}_str_table; (void){pfx}_str_len;')
-    c.append(f'    m->state = {states.index(model["initial_state"])};')
+    init_st_idx = states.index(model["initial_state"])
+    if init_st_idx != 0:
+        c.append(f'    m->state = {init_st_idx};')
     if has_text:
         for s in strings:
             b = s.encode('utf-8')
@@ -1399,7 +1462,9 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     for n in scalar_vars:
         idx = scalar_vars.index(n)
         init_val = model['variables'][n]['initial']
-        c.append(f'    m->v[{idx}] = {exp(init_val)};')
+        init_c = exp(init_val)
+        if init_c not in ('0', 'INT64_C(0)'):
+            c.append(f'    m->v[{idx}] = {init_c};')
     for n in byte_vars:
         bi = byte_vars.index(n)
         init_bytes = model['variables'][n]['initial']
@@ -1683,7 +1748,30 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                     ulines.append(f'    m->active[{ti}] = 0U;')
             if any(re.search(r'\b(?:rt|ec)\b', ln) for ln in ulines):
                 ulines.append('    if (*rt->err) return 0;')
-            units.append((outlinable, tuple(ulines)))
+            zidx = None
+            if k == 'set' and not pre_t and name not in byte_vars and val_c in ('0', 'INT64_C(0)') and si < 256:
+                zidx = si
+            units.append((outlinable, tuple(ulines), zidx))
+
+        # Coalesce runs of >= 4 consecutive pure scalar zero writes into fsa_zero_svars()
+        coalesced = []
+        ui = 0
+        while ui < len(units):
+            if units[ui][2] is not None:
+                uj = ui
+                while uj < len(units) and units[uj][2] is not None:
+                    uj += 1
+                if uj - ui >= 4:
+                    zbytes = ', '.join(str(units[uk][2]) + 'U' for uk in range(ui, uj))
+                    coalesced.append((True, (f'    {{ static const uint8_t _z[] = {{ {zbytes} }}; fsa_zero_svars(m->v, _z, sizeof(_z)); }}',)))
+                else:
+                    for uk in range(ui, uj):
+                        coalesced.append((units[uk][0], units[uk][1]))
+                ui = uj
+            else:
+                coalesced.append((units[ui][0], units[ui][1]))
+                ui += 1
+        units = coalesced
         to_st = states.index(r['to'])
         rule_to_state.append(to_st)
         skey = (rule_emits, tuple(units))
@@ -1693,7 +1781,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         rule_spec_idx.append(spec_index[skey])
 
     # Greedy contiguous action-block outlining over all action units (including emits)
-    for b_idx in range(32):
+    for b_idx in range(64):
         seq_occ = defaultdict(list)
         for uid, (_, units_list) in enumerate(unique_specs):
             n = len(units_list)
@@ -1708,7 +1796,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                     j += 1
                 if j - i >= 2:
                     for s in range(i, j - 1):
-                        for e_idx in range(s + 2, min(j + 1, s + 20)):
+                        for e_idx in range(s + 2, min(j + 1, s + 64)):
                             seq = tuple(units_list[s:e_idx])
                             if seq not in seen_in_u:
                                 seen_in_u.add(seq)

@@ -167,6 +167,7 @@ FSA_RT_DECL fsa_slice_t fsa_pack16be(fsa_arena_t *arena, int64_t n, uint16_t byt
 FSA_RT_DECL fsa_slice_t fsa_pack32be(fsa_arena_t *arena, int64_t n, uint16_t byte_cap, int *err);
 FSA_RT_DECL int64_t fsa_checksum16(fsa_slice_t a, uint16_t byte_cap, int *err);
 FSA_RT_DECL void fsa_buf_assign(uint8_t *dst, uint16_t *dst_len, uint16_t cap, fsa_slice_t src, int *err);
+FSA_RT_DECL void fsa_zero_svars(int64_t *v, const uint8_t *idxs, size_t n);
 FSA_RT_DECL int fsa_valid_utf8(const uint8_t *s, size_t n);
 FSA_RT_DECL int fsa_norm_event_args(
     int event, int num_events, const uint8_t *ev_origin, const int *ev_nfields,
@@ -577,6 +578,10 @@ FSA_RT_DEF int64_t fsa_rt_csum(const fsa_rt_ctx_t *rt, fsa_slice_t a) {
 
 FSA_RT_DEF void fsa_rt_assign(const fsa_rt_ctx_t *rt, uint8_t *dst, uint16_t *dst_len, uint16_t cap, fsa_slice_t src) {
     fsa_buf_assign(dst, dst_len, cap, src, rt->err);
+}
+
+FSA_RT_DEF void fsa_zero_svars(int64_t *v, const uint8_t *idxs, size_t n) {
+    for (size_t i = 0U; i < n; i++) v[idxs[i]] = 0;
 }
 
 FSA_RT_DEF void fsa_rt_pe_bytes(const fsa_rt_ctx_t *rt, fsa_val_t *dst, fsa_slice_t bs, int has_cb) {
