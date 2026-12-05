@@ -599,6 +599,13 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
     c.extend([
         f'static int {pfx}_bytes_match(const uint8_t *a, uint16_t alen, fsa_slice_t b, int wild) {{',
         '    if (wild && alen == 0U) return 1;',
+        '    if (wild) {',
+        '        int all_zero = 1;',
+        '        for (uint16_t k = 0U; k < alen; k++) {',
+        '            if (a[k] != 0U) { all_zero = 0; break; }',
+        '        }',
+        '        if (all_zero && (wild == 2 || alen == b.len)) return 1;',
+        '    }',
         '    return alen == b.len && (alen == 0U || memcmp(a, b.ptr, alen) == 0);',
         '}',
         '',
@@ -685,10 +692,22 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
             c.append(f'{indent}        if (cand->state == {_state_enum_sym(tmod, tmod["free_state"])}) continue;')
         for mv in step_cfg.get('match_vars', []):
             vkind, vidx, _ = _var_sym(tmod, mv['var'])
+            if 'from_field' not in mv:
+                if vkind == 'bytes':
+                    raise ValueError(f'Constant match_vars on bytes var {mv["var"]} not supported')
+                if 'int' in mv:
+                    c.append(f'{indent}        if (cand->v[{vidx}] != {integer(int(mv["int"]))}) continue;')
+                elif 'bool' in mv:
+                    c.append(f'{indent}        if (cand->v[{vidx}] != {1 if mv["bool"] else 0}) continue;')
+                else:
+                    raise ValueError(f'Unsupported match_vars entry: {mv}')
+                continue
             fidx, _ = _field_idx(src_mod, src_msg, mv['from_field'])
+            wild_any = bool(mv.get('wildcard_zero_any_len', False))
             wild = bool(mv.get('wildcard_empty_or_zero', False))
             if vkind == 'bytes':
-                c.append(f'{indent}        if (!{pfx}_bytes_match({tmod["prefix"]}_bvar_cptr(cand, {vidx}), cand->blen[{vidx}], it->fields[{fidx}].bytes, {1 if wild else 0})) continue;')
+                wmode = 2 if wild_any else (1 if wild else 0)
+                c.append(f'{indent}        if (!{pfx}_bytes_match({tmod["prefix"]}_bvar_cptr(cand, {vidx}), cand->blen[{vidx}], it->fields[{fidx}].bytes, {wmode})) continue;')
             else:
                 if wild:
                     c.append(f'{indent}        if (!(cand->v[{vidx}] == 0 || cand->v[{vidx}] == it->fields[{fidx}].i64)) continue;')
@@ -708,9 +727,34 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
             fst = _state_enum_sym(tmod, tmod['free_state'])
             c.append(f'{indent}    if (target_slot >= 0) {{')
             c.append(f'{indent}        int child = -1;')
-            c.append(f'{indent}        for (int i = 0; i < {tcap}; i++) {{')
-            c.append(f'{indent}            if (sys->m_{tmid}[i].state == {fst}) {{ child = i; break; }}')
-            c.append(f'{indent}        }}')
+            bk_var = step_cfg.get('backlog_var')
+            if bk_var:
+                bk_kind, bvi, _ = _var_sym(tmod, bk_var)
+                if bk_kind == 'bytes':
+                    raise ValueError(f'backlog_var {bk_var} must be scalar')
+                p_var = step_cfg.get('parent_slot_var')
+                if not p_var:
+                    raise ValueError('backlog_var requires parent_slot_var on fork_from_match')
+                _, pvi, _ = _var_sym(tmod, p_var)
+                bk_states = step_cfg.get('backlog_states') or []
+                if not bk_states:
+                    raise ValueError('backlog_var requires non-empty backlog_states on fork_from_match')
+                bk_cond = ' || '.join(f'bkc->state == {_state_enum_sym(tmod, s)}' for s in bk_states)
+                c.append(f'{indent}        int64_t bk_max = sys->m_{tmid}[target_slot].v[{bvi}];')
+                c.append(f'{indent}        int64_t bk_cur = 0;')
+                c.append(f'{indent}        for (int i = 0; i < {tcap}; i++) {{')
+                c.append(f'{indent}            const {tmod["prefix"]}_machine_t *bkc = &sys->m_{tmid}[i];')
+                c.append(f'{indent}            if (({bk_cond}) && bkc->v[{pvi}] == (int64_t)target_slot) bk_cur++;')
+                c.append(f'{indent}        }}')
+                c.append(f'{indent}        if (bk_cur < bk_max) {{')
+                c.append(f'{indent}            for (int i = 0; i < {tcap}; i++) {{')
+                c.append(f'{indent}                if (sys->m_{tmid}[i].state == {fst}) {{ child = i; break; }}')
+                c.append(f'{indent}            }}')
+                c.append(f'{indent}        }}')
+            else:
+                c.append(f'{indent}        for (int i = 0; i < {tcap}; i++) {{')
+                c.append(f'{indent}            if (sys->m_{tmid}[i].state == {fst}) {{ child = i; break; }}')
+                c.append(f'{indent}        }}')
             c.append(f'{indent}        if (child >= 0) {{')
             c.append(f'{indent}            {tmod["prefix"]}_init(&sys->m_{tmid}[child]);')
             for cv in step_cfg.get('copy_vars', []):

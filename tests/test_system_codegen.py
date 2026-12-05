@@ -793,6 +793,155 @@ int main(void) {
             subprocess.run([str(exe_on)], check=True)
             subprocess.run([str(exe_off)], check=True)
 
+    def test_wildcard_zero_any_len_const_match_vars_and_fork_backlog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            b = B
+            m_src = {
+                'ir_version': '0.6', 'semantics': 'flat-efsm-atomic-ordered-v1',
+                'protocol': 'mini-demux', 'scope': {'terminal_states': []},
+                'states': ['IDLE'], 'initial_state': 'IDLE',
+                'requirements': {'R': {'source': 's.md#r', 'interpretation': 'demux'}},
+                'variables': {},
+                'events': {'rx': {'origin': 'network', 'fields': {'dst_ip': 'bytes', 'port': 'int'}}},
+                'messages': {
+                    'syn_in': {'fields': {'dst_ip': 'bytes', 'port': 'int'}},
+                    'rst_out': {'fields': {'port': 'int'}},
+                },
+                'timers': {},
+                'transitions': [
+                    b.rule('SRC.RX', 'IDLE', 'IDLE', 'rx', True,
+                           [b.act_emit('syn_in', dst_ip=b.ev('dst_ip'), port=b.ev('port'))], ['R']),
+                ],
+                'invariants': [b.inv('OK', True, ['R'])],
+            }
+            m_dst = {
+                'ir_version': '0.6', 'semantics': 'flat-efsm-atomic-ordered-v1',
+                'protocol': 'mini-tcp', 'scope': {'terminal_states': []},
+                'states': ['CLOSED', 'LISTEN', 'SYN_RCVD'], 'initial_state': 'CLOSED',
+                'requirements': {'R': {'source': 's.md#r', 'interpretation': 'tcp'}},
+                'variables': {
+                    'local_ip': {'type': 'bytes', 'initial': []},
+                    'local_port': {'type': 'int', 'initial': 0},
+                    'v6only': {'type': 'int', 'initial': 1},
+                    'backlog': {'type': 'int', 'initial': 1},
+                    'parent_slot': {'type': 'int', 'initial': -1},
+                },
+                'events': {
+                    'listen': {'origin': 'application', 'fields': {'lip': 'bytes', 'port': 'int', 'v6only': 'int', 'bk': 'int'}},
+                    'syn': {'origin': 'network', 'fields': {'dst_ip': 'bytes', 'port': 'int'}},
+                },
+                'messages': {'accepted': {'fields': {'slot': 'int'}}},
+                'timers': {},
+                'transitions': [
+                    b.rule('TCP.LISTEN', 'CLOSED', 'LISTEN', 'listen', True,
+                           [b.act_set('local_ip', b.b_slice(b.ev('lip'), 0, 16)),
+                            b.act_set('local_port', b.ev('port')),
+                            b.act_set('v6only', b.ev('v6only')),
+                            b.act_set('backlog', b.ev('bk'))], ['R']),
+                    b.rule('TCP.SYN', 'CLOSED', 'SYN_RCVD', 'syn', True,
+                           [b.act_emit('accepted', slot=b.var('parent_slot'))], ['R']),
+                ],
+                'invariants': [b.inv('OK', True, ['R'])],
+            }
+            (root / 'src.json').write_text(json.dumps(m_src), encoding='utf-8')
+            (root / 'dst.json').write_text(json.dumps(m_dst), encoding='utf-8')
+            recipe = {
+                'schema': 'fsa-system-v1',
+                'system_name': 'dual_bk',
+                'bus_queue_cap': 8,
+                'bus_byte_cap': 64,
+                'modules': {
+                    'src': {'model': 'src.json', 'prefix': 'fsa_src', 'capacity': 1, 'byte_cap': 64, 'arena_cap': 512},
+                    'tcp': {'model': 'dst.json', 'prefix': 'fsa_tcp', 'capacity': 4, 'free_state': 'CLOSED', 'byte_cap': 64, 'arena_cap': 512},
+                },
+                'host_outputs': ['ACC', 'RST'],
+                'routes': {
+                    'src.syn_in': {
+                        'kind': 'lookup_chain',
+                        'attempts': [
+                            {
+                                'kind': 'fork_from_match',
+                                'target': 'tcp',
+                                'in_states': ['LISTEN'],
+                                'match_vars': [
+                                    {'var': 'local_port', 'from_field': 'port'},
+                                    {'var': 'local_ip', 'from_field': 'dst_ip', 'wildcard_empty_or_zero': True},
+                                ],
+                                'copy_vars': ['local_ip', 'local_port'],
+                                'parent_slot_var': 'parent_slot',
+                                'backlog_var': 'backlog',
+                                'backlog_states': ['SYN_RCVD'],
+                                'event': 'syn',
+                                'args': [{'from_field': 'dst_ip'}, {'from_field': 'port'}],
+                            },
+                            {
+                                'kind': 'fork_from_match',
+                                'target': 'tcp',
+                                'in_states': ['LISTEN'],
+                                'match_vars': [
+                                    {'var': 'local_port', 'from_field': 'port'},
+                                    {'var': 'v6only', 'int': 0},
+                                    {'var': 'local_ip', 'from_field': 'dst_ip', 'wildcard_zero_any_len': True},
+                                ],
+                                'copy_vars': ['local_ip', 'local_port'],
+                                'parent_slot_var': 'parent_slot',
+                                'backlog_var': 'backlog',
+                                'backlog_states': ['SYN_RCVD'],
+                                'event': 'syn',
+                                'args': [{'from_field': 'dst_ip'}, {'from_field': 'port'}],
+                            },
+                        ],
+                        'on_miss': {'kind': 'host_out', 'out_id': 'RST'},
+                    },
+                    'tcp.accepted': {'kind': 'host_out', 'out_id': 'ACC'},
+                },
+                'entrypoints': [
+                    {'name': 'rx', 'target': 'src', 'slot_mode': 'singleton', 'event': 'rx',
+                     'params': [{'name': 'dst_ip', 'type': 'bytes'}, {'name': 'port', 'type': 'int'}], 'is_rx': True},
+                    {'name': 'listen', 'target': 'tcp', 'slot_mode': 'slot_arg', 'event': 'listen',
+                     'params': [{'name': 'lip', 'type': 'bytes'}, {'name': 'port', 'type': 'int'},
+                                {'name': 'v6only', 'type': 'int'}, {'name': 'bk', 'type': 'int'}], 'is_api': True},
+                ],
+            }
+            (root / 'recipe.json').write_text(json.dumps(recipe), encoding='utf-8')
+            out = root / 'gen'
+            system_codegen.generate_system(root / 'recipe.json', out)
+            probe = root / 'probe.c'
+            probe.write_text('''#include <assert.h>
+#include "dual_bk.h"
+static int acc = 0, rst = 0;
+static void on_out(void *ctx, int out_id, uint16_t slot, const fsa_val_t *f, int nf) {
+    (void)ctx; (void)slot; (void)f; (void)nf;
+    if (out_id == DUAL_BK_OUT_ACC) acc++;
+    if (out_id == DUAL_BK_OUT_RST) rst++;
+}
+int main(void) {
+    dual_bk_system_t sys;
+    assert(dual_bk_init(&sys, on_out, NULL) == FSA_OK);
+    uint8_t z16[16] = {0};
+    uint8_t v4dst[4] = {10, 0, 0, 2};
+    uint8_t v6dst[16] = {0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2};
+    /* Slot 0: IPv6 :: with v6only=1, backlog=1 -> rejects v4, accepts 1st v6, drops 2nd v6 */
+    assert(dual_bk_listen(&sys, 1, 0, z16, 16U, 8080, 1, 1) == FSA_OK);
+    assert(dual_bk_rx(&sys, 2, v4dst, 4U, 8080) == FSA_OK);
+    assert(acc == 0 && rst == 1);
+    assert(dual_bk_rx(&sys, 3, v6dst, 16U, 8080) == FSA_OK);
+    assert(acc == 1 && rst == 1);
+    assert(dual_bk_rx(&sys, 4, v6dst, 16U, 8080) == FSA_OK);
+    assert(acc == 1 && rst == 1); /* backlog=1 absorbed silently without RST */
+    /* Slot 3: IPv6 :: with v6only=0, backlog=1 -> accepts v4 on dual-stack :: */
+    assert(dual_bk_listen(&sys, 5, 3, z16, 16U, 9090, 0, 1) == FSA_OK);
+    assert(dual_bk_rx(&sys, 6, v4dst, 4U, 9090) == FSA_OK);
+    assert(acc == 2 && rst == 1);
+    return 0;
+}
+''', encoding='utf-8')
+            exe = root / 'probe'
+            _compile([CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-I', str(out),
+                      str(out / 'fsa_src.c'), str(out / 'fsa_tcp.c'), str(out / 'dual_bk.c'), str(probe), '-o', str(exe)])
+            subprocess.run([str(exe)], check=True)
+
 
 if __name__ == '__main__':
     unittest.main()
