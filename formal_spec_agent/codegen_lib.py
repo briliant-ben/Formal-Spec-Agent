@@ -28,6 +28,125 @@ TEXT_CAP = 4096
 TEXT_POOL_CAP = 64
 
 
+def _rfc1071_checksum16(bs):
+    acc = 0
+    n = len(bs)
+    i = 0
+    while i + 1 < n:
+        acc += (bs[i] << 8) | bs[i + 1]
+        i += 2
+    if i < n:
+        acc += bs[i] << 8
+    while acc >> 16:
+        acc = (acc & 0xFFFF) + (acc >> 16)
+    return 0xFFFF - acc
+
+
+def _fold_eval_const(expr, byte_cap):
+    """If pure constant IR expression evaluates statically without error, return literal value; else None."""
+    if type(expr) is bool:
+        return expr
+    if type(expr) is int:
+        return expr
+    if isinstance(expr, dict):
+        if 'bytes' in expr and len(expr) == 1:
+            bs = expr['bytes']
+            return tuple(bs) if len(bs) <= byte_cap else None
+        if 'op' not in expr:
+            return None
+        op = expr['op']
+        args = expr['args']
+        if op == 'bytes_concat':
+            out = []
+            for a in args:
+                v = _fold_eval_const(a, byte_cap)
+                if not isinstance(v, tuple):
+                    return None
+                if len(out) + len(v) > byte_cap:
+                    return None
+                out.extend(v)
+            return tuple(out)
+        vals = [_fold_eval_const(a, byte_cap) for a in args]
+        if any(v is None for v in vals):
+            return None
+        a0 = vals[0]
+        a1 = vals[1] if len(vals) > 1 else None
+        a2 = vals[2] if len(vals) > 2 else None
+        if op in ('add', 'sub', 'mul') and type(a0) is int and type(a1) is int:
+            val = (a0 + a1) if op == 'add' else ((a0 - a1) if op == 'sub' else (a0 * a1))
+            return val if -(1 << 62) <= val <= (1 << 62) else None
+        if op == 'min' and type(a0) is int and type(a1) is int:
+            return a0 if a0 <= a1 else a1
+        if op in ('eq', 'ne', 'le', 'ge') and type(a0) is int and type(a1) is int:
+            if op == 'eq':
+                return a0 == a1
+            if op == 'ne':
+                return a0 != a1
+            return (a0 <= a1) if op == 'le' else (a0 >= a1)
+        if op in ('eq', 'ne') and isinstance(a0, tuple) and isinstance(a1, tuple):
+            return (a0 == a1) if op == 'eq' else (a0 != a1)
+        if op == 'not' and type(a0) is bool:
+            return not a0
+        if op == 'and' and type(a0) is bool and type(a1) is bool:
+            return a0 and a1
+        if op == 'or' and type(a0) is bool and type(a1) is bool:
+            return a0 or a1
+        if op == 'implies' and type(a0) is bool and type(a1) is bool:
+            return (not a0) or a1
+        if op == 'ite' and type(a0) is bool:
+            return a1 if a0 else a2
+        if op == 'bytes_len' and isinstance(a0, tuple):
+            return len(a0)
+        if op == 'bytes_at_or_zero' and isinstance(a0, tuple) and type(a1) is int:
+            return a0[a1] if 0 <= a1 < len(a0) else 0
+        if op == 'bytes_slice' and isinstance(a0, tuple) and type(a1) is int and type(a2) is int:
+            start = 0 if a1 < 0 else (len(a0) if a1 > len(a0) else a1)
+            avail = len(a0) - start
+            cnt = 0 if a2 < 0 else (avail if a2 > avail else a2)
+            return a0[start:start + cnt]
+        if op == 'bytes_pack8_mod' and type(a0) is int and byte_cap >= 1:
+            return (a0 & 0xFF,)
+        if op == 'bytes_pack16be_mod' and type(a0) is int and byte_cap >= 2:
+            return ((a0 >> 8) & 0xFF, a0 & 0xFF)
+        if op == 'bytes_pack32be_mod' and type(a0) is int and byte_cap >= 4:
+            return ((a0 >> 24) & 0xFF, (a0 >> 16) & 0xFF, (a0 >> 8) & 0xFF, a0 & 0xFF)
+        if op == 'bytes_internet_checksum16' and isinstance(a0, tuple):
+            return _rfc1071_checksum16(a0)
+    return None
+
+
+def _match_pack_at_raw(node, byte_cap):
+    if not (isinstance(node, dict) and node.get('op') == 'bytes_at_or_zero'):
+        return None
+    buf, off = node['args']
+    k = _fold_eval_const(off, byte_cap)
+    if type(k) is not int or k < 0:
+        return None
+    if not (isinstance(buf, dict) and 'op' in buf):
+        return None
+    bop = buf['op']
+    if bop == 'bytes_pack8_mod' and byte_cap >= 1 and k == 0:
+        return (8, 0, buf['args'][0])
+    if bop == 'bytes_pack16be_mod' and byte_cap >= 2 and k in (0, 1):
+        return (16, k, buf['args'][0])
+    if bop == 'bytes_pack32be_mod' and byte_cap >= 4 and k in (0, 1, 2, 3):
+        return (32, k, buf['args'][0])
+    return None
+
+
+def _render_pack_at_c(width, k, xc):
+    if width == 8:
+        return f'((int64_t)((uint8_t)({xc})))'
+    if width == 16:
+        if k == 0:
+            return f'((int64_t)(((uint16_t)({xc})) >> 8))'
+        return f'((int64_t)(((uint16_t)({xc})) & 0xFFU))'
+    shift = (3 - k) * 8
+    if shift == 0:
+        return f'((int64_t)(((uint32_t)({xc})) & 0xFFU))'
+    return f'((int64_t)((((uint32_t)({xc})) >> {shift}) & 0xFFU))'
+
+
 def _sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -243,6 +362,10 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             return strs[0]
         if len(strs) == 2:
             return f'fsa_rt_cat(rt, {strs[0]}, {strs[1]})'
+        if len(strs) == 3:
+            return f'fsa_rt_cat3(rt, {strs[0]}, {strs[1]}, {strs[2]})'
+        if len(strs) == 4:
+            return f'fsa_rt_cat4(rt, {strs[0]}, {strs[1]}, {strs[2]}, {strs[3]})'
         return f'fsa_rt_catv(rt, (const fsa_slice_t[]){{ {", ".join(strs)} }}, {len(strs)}U)'
 
     def exp_builder():
@@ -314,7 +437,29 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             return None
 
         def render_concat_leaves(leaves, event):
-            return _concat_c([render_expr(lf, event) for lf in leaves])
+            # Merge adjacent static byte slices at emit time without mutating AST structure.
+            items = []
+            for lf in leaves:
+                cv = _fold_eval_const(lf, byte_cap)
+                if isinstance(cv, tuple):
+                    if not cv:
+                        continue
+                    if items and isinstance(items[-1], tuple) and len(items[-1]) + len(cv) <= byte_cap:
+                        items[-1] = items[-1] + cv
+                    else:
+                        items.append(cv)
+                else:
+                    items.append(render_expr(lf, event))
+            if not items:
+                return 'fsa_slice_make(NULL, 0U)'
+            strs = []
+            for it in items:
+                if isinstance(it, tuple):
+                    sym = intern_byte_lit(it)
+                    strs.append('fsa_slice_make(NULL, 0U)' if sym is None else f'fsa_slice_make({sym}, {len(it)}U)')
+                else:
+                    strs.append(it)
+            return _concat_c(strs)
 
         def expand(e, event=None):
             if type(e) is bool:
@@ -334,7 +479,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 name = e['var']
                 if name in byte_vars:
                     bi = byte_vars.index(name)
-                    return f'fsa_slice_make({_bvar_expr("m", bi)}, m->blen[{bi}])'
+                    return f'{pfx}_bvar(m, {bi})'
                 return f'm->v[{scalar_vars.index(name)}]'
             if 'event' in e:
                 name = e['event']
@@ -347,6 +492,16 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 return f'(m->state == {states.index(e["state"])})'
             if 'timer_active' in e:
                 return f'(m->active[{timers.index(e["timer_active"])}] != 0)'
+
+            cval = _fold_eval_const(e, byte_cap)
+            if cval is not None:
+                if type(cval) is bool:
+                    return '1' if cval else '0'
+                if type(cval) is int:
+                    return integer(cval)
+                if isinstance(cval, tuple):
+                    sym = intern_byte_lit(cval)
+                    return 'fsa_slice_make(NULL, 0U)' if sym is None else f'fsa_slice_make({sym}, {len(cval)}U)'
 
             op = e['op']
             if op == 'bytes_concat':
@@ -369,6 +524,10 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 m16 = match_u16be_raw(e)
                 if m16 is not None:
                     return f'fsa_rt_u16be(rt, {render_expr(m16[0], event)}, {render_expr(m16[1], event)})'
+            if op == 'bytes_at_or_zero':
+                mpa = _match_pack_at_raw(e, byte_cap)
+                if mpa is not None:
+                    return _render_pack_at_c(mpa[0], mpa[1], render_expr(mpa[2], event))
             args = [render_expr(x, event) for x in e['args']]
             if op in ('eq', 'ne') and infer(e['args'][0], model, event) == 'bytes':
                 fn = f'fsa_slice_eq({args[0]}, {args[1]})'
@@ -415,7 +574,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         def render_expr(e, event=None):
             compound = isinstance(e, dict) and 'op' in e
             if not planning and compound:
-                key = expr_keys[(id(e), event)]
+                key = expr_keys.get((id(e), event))
                 if key in shared:
                     return f'{shared[key]}(m, ev, rt)'
             rendered = expand(e, event)
@@ -445,14 +604,16 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         for inv in model['invariants']:
             render_expr(inv['assert'], None)
 
-        min_expr_len = 75
+        min_expr_len = 64
         planning = False
         candidates = sorted((k for k, n in counts.items() if n >= 2),
                             key=lambda k: (ast_sizes[k], k))
         for k in candidates:
             e, ev = reps[k]
+            if ast_sizes[k] < 3:
+                continue
             body_after_sub = expand(e, ev)
-            if len(body_after_sub) >= min_expr_len or (counts[k] >= 4 and len(body_after_sub) >= 48):
+            if len(body_after_sub) >= min_expr_len or (counts[k] >= 3 and len(body_after_sub) >= 44):
                 shared[k] = f'{pfx}_expr_{len(shared)}'
                 shared_bodies[k] = body_after_sub
         return render_expr, shared, shared_bodies
@@ -526,6 +687,9 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 return f'((int64_t)({args_c[0]}).len)'
             if op_tag == 'bytes_slice':
                 return f'fsa_rt_slice(rt, {args_c[0]}, {args_c[1]}, {args_c[2]})'
+            if op_tag.startswith('pack_at_'):
+                _, _, w_s, k_s = op_tag.split('_')
+                return _render_pack_at_c(int(w_s), int(k_s), args_c[0])
             if op_tag == 'bytes_at_or_zero':
                 return f'fsa_rt_at(rt, {args_c[0]}, {args_c[1]})'
             if op_tag == 'bytes_pack8_mod':
@@ -575,7 +739,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 name = e['var']
                 if name in byte_vars:
                     bi = byte_vars.index(name)
-                    return f'fsa_slice_make({_bvar_expr("m", bi)}, m->blen[{bi}])'
+                    return f'{pfx}_bvar(m, {bi})'
                 return f'm->v[{scalar_vars.index(name)}]'
             if 'event' in e:
                 name = e['event']
@@ -617,6 +781,12 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 if m16 is not None:
                     ch = (build_ctree(m16[0], event), build_ctree(m16[1], event))
                     return ('int64_t', 'u16be', ch, apply_strict_op('u16be', [ch[0][3], ch[1][3]]), 1 + ch[0][4] + ch[1][4], e, event)
+            if op == 'bytes_at_or_zero':
+                mpa = _match_pack_at_raw(e, byte_cap)
+                if mpa is not None:
+                    tag = f'pack_at_{mpa[0]}_{mpa[1]}'
+                    ch = (build_ctree(mpa[2], event),)
+                    return ('int64_t', tag, ch, apply_strict_op(tag, [ch[0][3]]), 1 + ch[0][4], e, event)
             ch = tuple(build_ctree(a, event) for a in e['args'])
             op_tag = op
             if op in ('eq', 'ne') and ch[0][0] == 'fsa_slice_t':
@@ -660,7 +830,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 visit(rt, True)
 
             chosen = sorted(
-                (cs for cs in strict_set if total_cnt[cs] >= 2 and len(cs) >= 38),
+                (cs for cs in strict_set if total_cnt[cs] >= 2 and len(cs) >= 28),
                 key=lambda cs: (info[cs][4], len(cs), cs),
             )
             if not chosen:
@@ -679,7 +849,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             for cs in chosen:
                 tt = info[cs]
                 body_sub = apply_strict_op(tt[1], [render_sub(x) for x in tt[2]])
-                if len(body_sub) < 32:
+                if len(body_sub) < 24:
                     continue
                 vname = f'_tcse_{len(cse_decls)}'
                 cse_decls.append(f'    {tt[0]} {vname} = {body_sub};')
@@ -898,6 +1068,8 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     def render_tmpl_arg(arg_ct):
         if arg_ct[5] is not None:
             return exp(arg_ct[5], arg_ct[6])
+        if arg_ct[1] == 'concat_n' and arg_ct[2]:
+            return _concat_c([render_tmpl_arg(c) for c in arg_ct[2]])
         return arg_ct[3]
 
     # Build header
@@ -1119,12 +1291,6 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         c.append('#endif')
     c.append('')
 
-    for sym, vals in byte_lit_order:
-        raw = ', '.join(str(b) for b in vals)
-        c.append(f'static const uint8_t {sym}[{len(vals)}] = {{ {raw} }};')
-    if byte_lit_order:
-        c.append('')
-
     if has_text:
         c.extend([
             f'static int {pfx}_text_find(const {pfx}_text_pool_t *pool, const uint8_t *s, size_t n) {{',
@@ -1224,8 +1390,6 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     c.append('    (void)rt;')
     if strings:
         c.append(f'    (void){pfx}_str_table; (void){pfx}_str_len;')
-    for sym, _ in byte_lit_order:
-        c.append(f'    (void){sym};')
     c.append(f'    m->state = {states.index(model["initial_state"])};')
     if has_text:
         for s in strings:
@@ -1245,8 +1409,8 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         if init_bytes:
             raw = ','.join(str(x) for x in init_bytes)
             c.append(
-                f'    fsa_buf_assign({_bvar_expr("m", bi)}, &m->blen[{bi}], (uint16_t){_bvar_cap_macro(bi)}, '
-                f'fsa_slice_make((const uint8_t[]){{{raw}}}, {len(init_bytes)}U), &err);'
+                f'    {pfx}_assign_bvar(rt, m, {bi}, '
+                f'fsa_slice_make((const uint8_t[]){{{raw}}}, {len(init_bytes)}U));'
             )
     c.append('    if (err) return -err;')
     c.append(f'#if {PFX}_CHECK_INVARIANTS || !defined(FSA_SYSTEM_MODULE)')
@@ -1422,7 +1586,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                     ulines.extend(pre_t)
                     if name in byte_vars:
                         bi = byte_vars.index(name)
-                        ulines.append(f'        fsa_rt_assign(rt, {_bvar_expr("m", bi)}, &m->blen[{bi}], (uint16_t){_bvar_cap_macro(bi)}, {val_c});')
+                        ulines.append(f'        {pfx}_assign_bvar(rt, m, {bi}, {val_c});')
                     else:
                         si = scalar_vars.index(name)
                         ulines.append(f'        m->v[{si}] = {val_c};')
@@ -1430,7 +1594,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 else:
                     if name in byte_vars:
                         bi = byte_vars.index(name)
-                        ulines.append(f'    fsa_rt_assign(rt, {_bvar_expr("m", bi)}, &m->blen[{bi}], (uint16_t){_bvar_cap_macro(bi)}, {val_c});')
+                        ulines.append(f'    {pfx}_assign_bvar(rt, m, {bi}, {val_c});')
                     else:
                         si = scalar_vars.index(name)
                         ulines.append(f'    m->v[{si}] = {val_c};')
@@ -2058,6 +2222,76 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     ])
 
     # Emit only transitively referenced shared_helpers plus parameterized templates
+    fname_to_key = {fn: k for k, fn in shared_helpers.items()}
+    key_to_body = dict(shared_bodies)
+    expr_call_pat = re.compile(rf'\b({re.escape(pfx)}_expr_\d+)\(m, ev, rt\)')
+
+    def _helper_closure(seed_text):
+        found = set(expr_call_pat.findall(seed_text))
+        work = list(found)
+        while work:
+            cur_fn = work.pop()
+            if cur_fn in fname_to_key:
+                btxt = key_to_body[fname_to_key[cur_fn]]
+                for ref_fn in expr_call_pat.findall(btxt):
+                    if ref_fn not in found:
+                        found.add(ref_fn)
+                        work.append(ref_fn)
+        return found
+
+    # Prune 1-caller shared_helpers bottom-up whose inlined body remains compact (<= 240 chars).
+    for _pass in range(32):
+        tmpl_text_cur = (
+            '\n'.join('\n'.join(cd) + '\n' + tb for _, _, _, cd, tb in tmpl_defs)
+            + '\n'
+            + '\n'.join('\n'.join(cd) + '\n' + '\n'.join(fbs) for _, _, _, cd, fbs in etmpl_defs)
+        )
+        all_live_pre = _helper_closure('\n'.join(c[shared_insert_idx:]) + '\n' + tmpl_text_cur)
+        ref_counts = Counter()
+        for idx_line in range(shared_insert_idx, len(c)):
+            for mfn in expr_call_pat.findall(c[idx_line]):
+                ref_counts[mfn] += 1
+        for mfn in expr_call_pat.findall(tmpl_text_cur):
+            ref_counts[mfn] += 1
+        for fn in all_live_pre:
+            if fn in fname_to_key:
+                for mfn in expr_call_pat.findall(key_to_body[fname_to_key[fn]]):
+                    ref_counts[mfn] += 1
+
+        one_call = {
+            fn for fn in all_live_pre
+            if ref_counts[fn] == 1 and fn in fname_to_key
+            and len(key_to_body[fname_to_key[fn]]) <= 320
+            and f'{fn}(' not in key_to_body[fname_to_key[fn]]
+        }
+        if not one_call:
+            break
+        # Bottom-up: only inline helpers that do not themselves call another 1-caller candidate in this wave.
+        inline_map = {
+            fn: key_to_body[fname_to_key[fn]]
+            for fn in one_call
+            if not any(child in one_call for child in expr_call_pat.findall(key_to_body[fname_to_key[fn]]))
+        }
+        if not inline_map:
+            inline_map = {fn: key_to_body[fname_to_key[fn]] for fn in one_call}
+
+        def _sub_inline(txt):
+            if pfx not in txt:
+                return txt
+            return expr_call_pat.sub(lambda mm: inline_map.get(mm.group(1), mm.group(0)), txt)
+
+        for idx_line in range(shared_insert_idx, len(c)):
+            if expr_call_pat.search(c[idx_line]):
+                c[idx_line] = _sub_inline(c[idx_line])
+        for ti_idx, (tname, rtype, ptypes, cd, tb) in enumerate(tmpl_defs):
+            tmpl_defs[ti_idx] = (tname, rtype, ptypes, [_sub_inline(x) for x in cd], _sub_inline(tb))
+        for ei_idx, (etname, mid, ptypes, cd, fbs) in enumerate(etmpl_defs):
+            etmpl_defs[ei_idx] = (etname, mid, ptypes, [_sub_inline(x) for x in cd], [_sub_inline(x) for x in fbs])
+        for k_fn in list(all_live_pre):
+            if k_fn not in inline_map and k_fn in fname_to_key:
+                key_to_body[fname_to_key[k_fn]] = _sub_inline(key_to_body[fname_to_key[k_fn]])
+
+    shared_bodies = key_to_body
     inv_text = '\n'.join(c[shared_insert_idx:inv_end_idx])
     non_inv_text = '\n'.join(c[inv_end_idx:])
     tmpl_text = (
@@ -2065,27 +2299,64 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         + '\n'
         + '\n'.join('\n'.join(cd) + '\n' + '\n'.join(fbs) for _, _, _, cd, fbs in etmpl_defs)
     )
-    fname_to_key = {fn: k for k, fn in shared_helpers.items()}
-    expr_pat = re.compile(rf'\b{re.escape(pfx)}_expr_\d+\b')
-
-    def _helper_closure(seed_text):
-        found = set(expr_pat.findall(seed_text))
-        work = list(found)
-        while work:
-            cur_fn = work.pop()
-            if cur_fn in fname_to_key:
-                btxt = shared_bodies[fname_to_key[cur_fn]]
-                for ref_fn in expr_pat.findall(btxt):
-                    if ref_fn not in found:
-                        found.add(ref_fn)
-                        work.append(ref_fn)
-        return found
-
     always_live = _helper_closure(non_inv_text + '\n' + tmpl_text)
     all_live = always_live | _helper_closure(inv_text)
     inv_only = all_live - always_live
 
-    helper_lines = []
+    always_scope_text = non_inv_text + '\n' + tmpl_text + '\n' + '\n'.join(
+        shared_bodies[fname_to_key[fn]] for fn in always_live if fn in fname_to_key
+    )
+    inv_scope_text = inv_text + '\n' + '\n'.join(
+        shared_bodies[fname_to_key[fn]] for fn in inv_only if fn in fname_to_key
+    )
+
+    bvar_helper_lines = []
+    if nb > 0:
+        bvar_sym = f'{pfx}_bvar('
+        bvar_always = bvar_sym in always_scope_text
+        bvar_inv = (not bvar_always) and (bvar_sym in inv_scope_text)
+        assign_sym = f'{pfx}_assign_bvar('
+        assign_used = (assign_sym in non_inv_text)
+
+        if bvar_always:
+            bvar_helper_lines.extend([
+                f'static fsa_slice_t {pfx}_bvar(const {pfx}_machine_t *m, int bi) {{',
+                f'    return fsa_slice_make({pfx}_bvar_cptr(m, bi), m->blen[bi]);',
+                '}',
+            ])
+        elif bvar_inv:
+            bvar_helper_lines.extend([
+                f'#if {PFX}_CHECK_INVARIANTS || !defined(FSA_SYSTEM_MODULE)',
+                f'static fsa_slice_t {pfx}_bvar(const {pfx}_machine_t *m, int bi) {{',
+                f'    return fsa_slice_make({pfx}_bvar_cptr(m, bi), m->blen[bi]);',
+                '}',
+                '#endif',
+            ])
+        if assign_used:
+            bvar_helper_lines.extend([
+                f'static void {pfx}_assign_bvar(const fsa_rt_ctx_t *rt, {pfx}_machine_t *m, int bi, fsa_slice_t src) {{',
+                f'    fsa_rt_assign(rt, {pfx}_bvar_ptr(m, bi), &m->blen[bi], {pfx}_bvar_cap(bi), src);',
+                '}',
+            ])
+
+    lit_lines = []
+    if byte_lit_order:
+        lit_pat = re.compile(rf'\b{re.escape(pfx)}_lit_\d+\b')
+        lit_always = set(lit_pat.findall(always_scope_text))
+        lit_inv = set(lit_pat.findall(inv_scope_text)) - lit_always
+        for sym, vals in byte_lit_order:
+            if sym in lit_always:
+                raw = ', '.join(str(b) for b in vals)
+                lit_lines.append(f'static const uint8_t {sym}[{len(vals)}] = {{ {raw} }};')
+        inv_lits = [(sym, vals) for sym, vals in byte_lit_order if sym in lit_inv]
+        if inv_lits:
+            lit_lines.append(f'#if {PFX}_CHECK_INVARIANTS || !defined(FSA_SYSTEM_MODULE)')
+            for sym, vals in inv_lits:
+                raw = ', '.join(str(b) for b in vals)
+                lit_lines.append(f'static const uint8_t {sym}[{len(vals)}] = {{ {raw} }};')
+            lit_lines.append('#endif')
+
+    helper_lines = lit_lines + bvar_helper_lines
     live_helper_count = 0
 
     def _emit_helper_item(kind, srep, fname):

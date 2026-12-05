@@ -172,14 +172,32 @@ FSA_RT_DECL int fsa_norm_event_args(
     int event, int num_events, const uint8_t *ev_origin, const int *ev_nfields,
     const uint8_t *ev_kinds_flat, int kinds_stride,
     const fsa_val_t *args, int nargs, uint16_t byte_cap, fsa_val_t *ev_norm);
+FSA_RT_DECL int64_t fsa_rt_ovf_slow(const fsa_rt_ctx_t *rt);
+#if defined(__GNUC__) || defined(__clang__)
+static inline int64_t fsa_rt_add(const fsa_rt_ctx_t *rt, int64_t a, int64_t b) {
+    int64_t out = 0;
+    return __builtin_add_overflow(a, b, &out) ? fsa_rt_ovf_slow(rt) : out;
+}
+static inline int64_t fsa_rt_sub(const fsa_rt_ctx_t *rt, int64_t a, int64_t b) {
+    int64_t out = 0;
+    return __builtin_sub_overflow(a, b, &out) ? fsa_rt_ovf_slow(rt) : out;
+}
+static inline int64_t fsa_rt_mul(const fsa_rt_ctx_t *rt, int64_t a, int64_t b) {
+    int64_t out = 0;
+    return __builtin_mul_overflow(a, b, &out) ? fsa_rt_ovf_slow(rt) : out;
+}
+#else
 FSA_RT_DECL int64_t fsa_rt_add(const fsa_rt_ctx_t *rt, int64_t a, int64_t b);
 FSA_RT_DECL int64_t fsa_rt_sub(const fsa_rt_ctx_t *rt, int64_t a, int64_t b);
 FSA_RT_DECL int64_t fsa_rt_mul(const fsa_rt_ctx_t *rt, int64_t a, int64_t b);
+#endif
 FSA_RT_DECL fsa_slice_t fsa_rt_slice(const fsa_rt_ctx_t *rt, fsa_slice_t a, int64_t offset, int64_t count);
 FSA_RT_DECL int64_t fsa_rt_at(const fsa_rt_ctx_t *rt, fsa_slice_t a, int64_t offset);
 FSA_RT_DECL int64_t fsa_rt_u16be(const fsa_rt_ctx_t *rt, fsa_slice_t a, int64_t offset);
 FSA_RT_DECL int64_t fsa_rt_u32be(const fsa_rt_ctx_t *rt, fsa_slice_t a, int64_t offset);
 FSA_RT_DECL fsa_slice_t fsa_rt_cat(const fsa_rt_ctx_t *rt, fsa_slice_t a, fsa_slice_t b);
+FSA_RT_DECL fsa_slice_t fsa_rt_cat3(const fsa_rt_ctx_t *rt, fsa_slice_t a, fsa_slice_t b, fsa_slice_t c);
+FSA_RT_DECL fsa_slice_t fsa_rt_cat4(const fsa_rt_ctx_t *rt, fsa_slice_t a, fsa_slice_t b, fsa_slice_t c, fsa_slice_t d);
 FSA_RT_DECL fsa_slice_t fsa_rt_catv(const fsa_rt_ctx_t *rt, const fsa_slice_t *parts, size_t n);
 FSA_RT_DECL fsa_slice_t fsa_rt_p8(const fsa_rt_ctx_t *rt, int64_t n);
 FSA_RT_DECL fsa_slice_t fsa_rt_p16(const fsa_rt_ctx_t *rt, int64_t n);
@@ -481,6 +499,12 @@ FSA_RT_DEF int fsa_norm_event_args(
     return FSA_OK;
 }
 
+FSA_RT_DEF int64_t fsa_rt_ovf_slow(const fsa_rt_ctx_t *rt) {
+    if (!*rt->err) *rt->err = FSA_ERR_OVERFLOW;
+    return 0;
+}
+
+#if !(defined(__GNUC__) || defined(__clang__))
 FSA_RT_DEF int64_t fsa_rt_add(const fsa_rt_ctx_t *rt, int64_t a, int64_t b) {
     return fsa_add(a, b, rt->err);
 }
@@ -492,6 +516,7 @@ FSA_RT_DEF int64_t fsa_rt_sub(const fsa_rt_ctx_t *rt, int64_t a, int64_t b) {
 FSA_RT_DEF int64_t fsa_rt_mul(const fsa_rt_ctx_t *rt, int64_t a, int64_t b) {
     return fsa_mul(a, b, rt->err);
 }
+#endif
 
 FSA_RT_DEF fsa_slice_t fsa_rt_slice(const fsa_rt_ctx_t *rt, fsa_slice_t a, int64_t offset, int64_t count) {
     return fsa_slice_sub(a, offset, count, rt->byte_cap, rt->err);
@@ -511,6 +536,14 @@ FSA_RT_DEF int64_t fsa_rt_u32be(const fsa_rt_ctx_t *rt, fsa_slice_t a, int64_t o
 
 FSA_RT_DEF fsa_slice_t fsa_rt_cat(const fsa_rt_ctx_t *rt, fsa_slice_t a, fsa_slice_t b) {
     return fsa_concat(rt->arena, a, b, rt->byte_cap, rt->err);
+}
+
+FSA_RT_DEF fsa_slice_t fsa_rt_cat3(const fsa_rt_ctx_t *rt, fsa_slice_t a, fsa_slice_t b, fsa_slice_t c) {
+    return fsa_concat3(rt->arena, a, b, c, rt->byte_cap, rt->err);
+}
+
+FSA_RT_DEF fsa_slice_t fsa_rt_cat4(const fsa_rt_ctx_t *rt, fsa_slice_t a, fsa_slice_t b, fsa_slice_t c, fsa_slice_t d) {
+    return fsa_concat4(rt->arena, a, b, c, d, rt->byte_cap, rt->err);
 }
 
 FSA_RT_DEF fsa_slice_t fsa_rt_catv(const fsa_rt_ctx_t *rt, const fsa_slice_t *parts, size_t n) {

@@ -681,6 +681,141 @@ int main(void) {
             ])
             subprocess.run([str(ov_exe)], check=True, timeout=15)
 
+    def test_constant_folding_pack_at_peephole_and_bvar_helpers_preserve_errors(self):
+        model = {
+            'ir_version': '0.6',
+            'semantics': 'flat-efsm-atomic-ordered-v1',
+            'protocol': 'c0_fold_peephole',
+            'scope': {'terminal_states': [], 'excluded': ['toy']},
+            'requirements': {'FOLD': {'source': 's.md#fold', 'interpretation': 'exact folding'}},
+            'states': ['READY'],
+            'initial_state': 'READY',
+            'timers': {},
+            'variables': {
+                'tag': {'type': 'int', 'initial': 0},
+                'buf': {'type': 'bytes', 'initial': []},
+            },
+            'events': {
+                'run': {'origin': 'application', 'fields': {'x': 'int', 'raw': 'bytes'}},
+                'ovf': {'origin': 'application', 'fields': {'x': 'int'}},
+                'bad_cap': {'origin': 'application', 'fields': {}},
+            },
+            'messages': {
+                'out': {'fields': {'hi': 'int', 'lo': 'int', 'b0': 'int', 'hdr': 'bytes', 'csum': 'int'}},
+            },
+            'transitions': [
+                {
+                    'id': 'FOLD.RUN',
+                    'from': 'READY',
+                    'to': 'READY',
+                    'event': 'run',
+                    'guard': {'op': 'ge', 'args': [{'op': 'bytes_len', 'args': [{'op': 'bytes_concat', 'args': [{'bytes': [1, 2]}, {'op': 'bytes_pack16be_mod', 'args': [{'op': 'add', 'args': [3, 4]}]}]}]}, 4]},
+                    'actions': [
+                        {'set': {'var': 'tag', 'value': {'op': 'bytes_at_or_zero', 'args': [{'op': 'bytes_pack32be_mod', 'args': [{'event': 'x'}]}, 2]}}},
+                        {'set': {'var': 'buf', 'value': {'op': 'bytes_concat', 'args': [
+                            {'op': 'bytes_pack8_mod', 'args': [0x45]},
+                            {'op': 'bytes_concat', 'args': [
+                                {'op': 'bytes_pack16be_mod', 'args': [{'op': 'add', 'args': [10, 20]}]},
+                                {'event': 'raw'},
+                            ]},
+                        ]}}},
+                        {'emit': {'message': 'out', 'fields': {
+                            'hi': {'op': 'bytes_at_or_zero', 'args': [{'op': 'bytes_pack16be_mod', 'args': [{'event': 'x'}]}, 0]},
+                            'lo': {'op': 'bytes_at_or_zero', 'args': [{'op': 'bytes_pack16be_mod', 'args': [{'event': 'x'}]}, 1]},
+                            'b0': {'op': 'bytes_at_or_zero', 'args': [{'op': 'bytes_pack8_mod', 'args': [{'event': 'x'}]}, 0]},
+                            'hdr': {'op': 'bytes_slice', 'args': [{'var': 'buf'}, 0, 3]},
+                            'csum': {'op': 'bytes_internet_checksum16', 'args': [{'bytes': [0x45, 0x00, 0x00, 0x1E]}]},
+                        }}},
+                    ],
+                    'requirements': ['FOLD'],
+                },
+                {
+                    'id': 'FOLD.OVF',
+                    'from': 'READY',
+                    'to': 'READY',
+                    'event': 'ovf',
+                    'guard': True,
+                    'actions': [
+                        {'set': {'var': 'tag', 'value': {'op': 'bytes_at_or_zero', 'args': [{'op': 'bytes_pack16be_mod', 'args': [{'op': 'add', 'args': [{'event': 'x'}, 1]}]}, 0]}}},
+                    ],
+                    'requirements': ['FOLD'],
+                },
+                {
+                    'id': 'FOLD.BADCAP',
+                    'from': 'READY',
+                    'to': 'READY',
+                    'event': 'bad_cap',
+                    'guard': True,
+                    'actions': [
+                        {'set': {'var': 'buf', 'value': {'op': 'bytes_concat', 'args': [{'bytes': [1, 2, 3]}, {'bytes': [4, 5]}]}}},
+                    ],
+                    'requirements': ['FOLD'],
+                },
+            ],
+            'invariants': [
+                {'id': 'BUF_BOUND', 'assert': {'op': 'le', 'args': [{'op': 'bytes_len', 'args': [{'var': 'buf'}]}, 4]}, 'requirements': ['FOLD']},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mpath = root / 'fold.json'
+            mpath.write_text(json.dumps(model), encoding='utf-8')
+            for fast_flag, sub in [(True, 'fast'), (False, 'strict')]:
+                out_dir = root / sub
+                codegen_lib.generate_lib(
+                    mpath, out_dir, prefix=f'c0_{sub}', byte_cap=4, fast_dispatch=fast_flag,
+                )
+                c_txt = (out_dir / f'c0_{sub}.c').read_text()
+                self.assertIn(f'c0_{sub}_bvar', c_txt)
+                self.assertIn(f'c0_{sub}_assign_bvar', c_txt)
+                self.assertNotIn('fsa_rt_csum', c_txt)
+                obj = root / f'{sub}.o'
+                _compile([
+                    CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-Wsign-compare', '-Wtype-limits',
+                    '-Os', '-c', str(out_dir / f'c0_{sub}.c'), '-o', str(obj),
+                ])
+
+            drv = root / 'drv.c'
+            drv.write_text('''#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include "c0_fast.h"
+static int64_t got_hi, got_lo, got_b0, got_csum;
+static uint8_t got_hdr[8];
+static uint16_t got_hdr_len;
+static void on_out(void *ctx, int msg_id, const fsa_val_t *fields, int nfields) {
+    (void)ctx;
+    assert(msg_id == C0_FAST_MSG_OUT && nfields == 5);
+    got_hi = fields[0].i64;
+    got_lo = fields[1].i64;
+    got_b0 = fields[2].i64;
+    got_hdr_len = fields[3].bytes.len;
+    if (got_hdr_len) memcpy(got_hdr, fields[3].bytes.ptr, got_hdr_len);
+    got_csum = fields[4].i64;
+}
+int main(void) {
+    c0_fast_machine_t m;
+    assert(c0_fast_init(&m) == FSA_OK);
+    uint8_t empty[1] = {0};
+    fsa_val_t args[2] = { fsa_val_int(-258), fsa_val_bytes(empty, 0) };
+    assert(c0_fast_step(&m, 10, C0_FAST_EV_RUN, args, 2, on_out, NULL, NULL) == FSA_OK);
+    /* -258 in 16-bit two's complement = 0xFEFE; in 32-bit = 0xFFFFFEFE */
+    assert(got_hi == 0xFE && got_lo == 0xFE && got_b0 == 0xFE && m.v[C0_FAST_SVAR_TAG] == 0xFE);
+    assert(got_hdr_len == 3 && got_hdr[0] == 0x45 && got_hdr[1] == 0x00 && got_hdr[2] == 30);
+    assert(got_csum == 0xBAE1);
+    fsa_val_t ovf_a[1] = { fsa_val_int(INT64_MAX) };
+    assert(c0_fast_step(&m, 20, C0_FAST_EV_OVF, ovf_a, 1, on_out, NULL, NULL) == -FSA_ERR_OVERFLOW);
+    assert(c0_fast_step(&m, 30, C0_FAST_EV_BAD_CAP, NULL, 0, on_out, NULL, NULL) == -FSA_ERR_BYTE_CAP);
+    return 0;
+}
+''')
+            exe = root / 'drv'
+            _compile([
+                CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-Wsign-compare', '-Wtype-limits',
+                '-I', str(root / 'fast'), str(drv), str(root / 'fast' / 'c0_fast.c'), '-o', str(exe),
+            ])
+            subprocess.run([str(exe)], check=True, timeout=15)
+
 
 if __name__ == '__main__':
     unittest.main()
