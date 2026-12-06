@@ -1076,7 +1076,7 @@ int main(void) {
             subprocess.run([str(exe)], check=True, timeout=15)
 
     def test_expr_template_anti_unification_and_local_cse(self):
-        def big_csum_expr(bv_name, tag_byte):
+        def big_csum_expr(bv_name, tag_expr):
             return {
                 'op': 'bytes_internet_checksum16',
                 'args': [{
@@ -1088,7 +1088,7 @@ int main(void) {
                             {'op': 'bytes_concat', 'args': [
                                 {'op': 'bytes_pack16be_mod', 'args': [{'op': 'add', 'args': [{'var': 'len_a'}, {'var': 'len_b'}]}]},
                                 {'op': 'bytes_concat', 'args': [
-                                    {'op': 'bytes_pack8_mod', 'args': [tag_byte]},
+                                    {'op': 'bytes_pack8_mod', 'args': [tag_expr]},
                                     {'op': 'bytes_concat', 'args': [
                                         {'op': 'bytes_slice', 'args': [{'event': 'pkt'}, 0, 16]},
                                         {'op': 'bytes_concat', 'args': [
@@ -1107,10 +1107,11 @@ int main(void) {
             }
 
         e0 = big_csum_expr('bv0', 135)
-        e1 = big_csum_expr('bv1', 136)
+        e1 = big_csum_expr('bv1', {'event': 'sel'})
         # Repeat a strict subexpression twice inside an expr helper
         dup_sub = {'op': 'bytes_at_or_zero', 'args': [{'op': 'bytes_slice', 'args': [{'event': 'pkt'}, 4, 8]}, 2]}
-        dup_expr = {'op': 'add', 'args': [dup_sub, {'op': 'add', 'args': [dup_sub, 1]}]}
+        dup_expr0 = {'op': 'add', 'args': [dup_sub, {'op': 'add', 'args': [dup_sub, 1]}]}
+        dup_expr1 = {'op': 'add', 'args': [dup_sub, {'op': 'add', 'args': [dup_sub, 2]}]}
         model = {
             'ir_version': '0.6',
             'semantics': 'flat-efsm-atomic-ordered-v1',
@@ -1138,7 +1139,7 @@ int main(void) {
                     'guard': {'op': 'eq', 'args': [{'event': 'sel'}, 0]},
                     'actions': [
                         {'set': {'var': 'out_c', 'value': e0}},
-                        {'emit': {'message': 'm0', 'fields': {'c': e0, 'd': dup_expr}}},
+                        {'emit': {'message': 'm0', 'fields': {'c': e0, 'd': dup_expr0}}},
                     ],
                     'requirements': ['REQ_ET'],
                 },
@@ -1147,7 +1148,7 @@ int main(void) {
                     'guard': {'op': 'eq', 'args': [{'event': 'sel'}, 1]},
                     'actions': [
                         {'set': {'var': 'out_c', 'value': e1}},
-                        {'emit': {'message': 'm0', 'fields': {'c': e1, 'd': dup_expr}}},
+                        {'emit': {'message': 'm0', 'fields': {'c': e1, 'd': dup_expr1}}},
                     ],
                     'requirements': ['REQ_ET'],
                 },
@@ -1162,9 +1163,13 @@ int main(void) {
             codegen_lib.generate_lib(mp, out_dir, prefix='etc0', byte_cap=128, arena_cap=1024, fast_dispatch=True)
             c_src = (out_dir / 'etc0.c').read_text(encoding='utf-8')
             self.assertIn('etc0_etmpl_0(', c_src)
+            self.assertIn('etc0_tmpl_0(', c_src)
             self.assertIn('_tcse_0', c_src)
-            self.assertIn('etc0_eval_ctx_t', c_src)
-            self.assertIn('(cx)', c_src)
+            self.assertNotIn('etc0_eval_ctx_t', c_src)
+            self.assertNotIn('(cx)', c_src)
+            self.assertEqual(c_src.count('fsa_rt_csumv('), 2)
+            self.assertIn('etc0_expr_1(const etc0_machine_t *m, const fsa_rt_ctx_t *rt)', c_src)
+            self.assertIn('etc0_expr_2(const fsa_val_t *ev, const fsa_rt_ctx_t *rt)', c_src)
             drv = root / 'drv.c'
             drv.write_text('''
 #include <assert.h>
@@ -1180,7 +1185,7 @@ int main(void) {
     assert(m.v[2] == g_c[0] && g_c[1] == (7 * 2 + 1));
     fsa_val_t a1[2] = { fsa_val_bytes(pkt, 32), fsa_val_int(1) };
     assert(etc0_step(&m, 2, ETC0_EV_E0, a1, 2, on_out, NULL, NULL) == FSA_OK);
-    assert(m.v[2] == g_c[0] && g_c[0] != 0);
+    assert(m.v[2] == g_c[0] && g_c[0] != 0 && g_c[1] == (7 * 2 + 2));
     return 0;
 }
 ''', encoding='utf-8')
