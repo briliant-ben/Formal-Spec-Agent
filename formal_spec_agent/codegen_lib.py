@@ -257,6 +257,52 @@ def _partition_rules(rule_indices, constraints_by_rule, used_vars, min_leaf=4):
 _OVF_FREE_LIM = (1 << 62)
 
 
+def _raw_concat_leaves(node):
+    if isinstance(node, dict) and node.get('op') == 'bytes_concat':
+        return _raw_concat_leaves(node['args'][0]) + _raw_concat_leaves(node['args'][1])
+    return [node]
+
+
+def _match_sub_if_ge(node):
+    """Match `ite(ge(a, c), sub(a, c), a)` for constant integer `c > 0`."""
+    if not (isinstance(node, dict) and node.get('op') == 'ite'):
+        return None
+    cond, t_br, f_br = node['args']
+    if not (isinstance(cond, dict) and cond.get('op') == 'ge'):
+        return None
+    a, c = cond['args']
+    if type(c) is not int or c <= 0:
+        return None
+    if f_br == a and isinstance(t_br, dict) and t_br.get('op') == 'sub' and t_br['args'] == [a, c]:
+        return (a, c)
+    return None
+
+
+def _match_pow2_mod_chain(node):
+    """Collapse cascading power-of-2 conditional subtracts into `(base, mask)` when proven in range."""
+    cs = []
+    cur = node
+    while True:
+        m = _match_sub_if_ge(cur)
+        if m is None:
+            break
+        cur, c = m
+        cs.append(c)
+    if not cs:
+        return None
+    c0 = cs[0]
+    if c0 <= 0 or (c0 & (c0 - 1)) != 0:
+        return None
+    for idx in range(1, len(cs)):
+        if cs[idx] != 2 * cs[idx - 1]:
+            return None
+    p_hi = cs[-1]
+    bounds = _expr_int_bounds(cur)
+    if bounds is None or bounds[0] < 0 or bounds[1] >= 2 * p_hi:
+        return None
+    return (cur, c0 - 1)
+
+
 def _expr_int_bounds(e):
     """Return conservative unconditional `(lo, hi)` bounds within `[-2^62, 2^62]`, or None."""
     if type(e) is bool:
@@ -271,7 +317,7 @@ def _expr_int_bounds(e):
         return None
     op = e['op']
     args = e['args']
-    if op in ('bytes_length', 'bytes_internet_checksum16'):
+    if op in ('bytes_len', 'bytes_internet_checksum16'):
         return (0, 65535)
     if op == 'bytes_at_or_zero':
         return (0, 255)
@@ -279,6 +325,16 @@ def _expr_int_bounds(e):
         return (0, 0xFFFFFFFF)
     if op in ('eq', 'ne', 'le', 'ge', 'and', 'or', 'not', 'implies', 'seq_lt', 'seq_le', 'seq_comparable'):
         return (0, 1)
+    if op == 'ite':
+        pm = _match_pow2_mod_chain(e)
+        if pm is not None:
+            return (0, pm[1])
+        sg = _match_sub_if_ge(e)
+        if sg is not None:
+            ba = _expr_int_bounds(sg[0])
+            if ba is not None and ba[0] >= 0:
+                c = sg[1]
+                return (0, max(ba[1] - c, c - 1))
     bs = [_expr_int_bounds(a) for a in args]
     if op == 'min':
         if bs[0] is not None and bs[1] is not None:
@@ -421,6 +477,78 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             return f'fsa_rt_cat4(rt, {strs[0]}, {strs[1]}, {strs[2]}, {strs[3]})'
         return f'fsa_rt_catv(rt, (const fsa_slice_t[]){{ {", ".join(strs)} }}, {len(strs)}U)'
 
+    def _is_error_free_val(node):
+        if type(node) in (bool, int, str):
+            return True
+        if not isinstance(node, dict):
+            return False
+        if 'seq' in node or 'var' in node or 'event' in node or 'state' in node or 'timer_active' in node:
+            return True
+        if 'bytes' in node:
+            return len(node['bytes']) <= byte_cap
+        if 'op' not in node:
+            return False
+        nop = node['op']
+        nargs = node['args']
+        if nop in ('bytes_concat', 'bytes_pack8_mod', 'bytes_pack16be_mod', 'bytes_pack32be_mod',
+                   'bytes_internet_checksum16', 'bytes_at_or_zero', 'bytes_slice'):
+            return False
+        if nop == 'bytes_len':
+            a0 = nargs[0]
+            if isinstance(a0, dict) and ('var' in a0 or 'event' in a0):
+                return True
+            if isinstance(a0, dict) and 'bytes' in a0:
+                return len(a0['bytes']) <= byte_cap
+            return False
+        if nop in ('add', 'sub', 'mul') and _expr_int_bounds(node) is None:
+            return False
+        return all(_is_error_free_val(a) for a in nargs)
+
+    def _try_concat_len_parts(concat_node):
+        """If every leaf of `concat_node` is error-free and sum(max_len) <= byte_cap, return `(const_sum, dyn_leaves)`."""
+        const_sum = 0
+        max_sum = 0
+        dyn_leaves = []
+        for lf in _raw_concat_leaves(concat_node):
+            cv = _fold_eval_const(lf, byte_cap)
+            if isinstance(cv, tuple):
+                const_sum += len(cv)
+                max_sum += len(cv)
+            elif isinstance(lf, dict) and lf.get('op') in ('bytes_pack8_mod', 'bytes_pack16be_mod', 'bytes_pack32be_mod'):
+                pw = {'bytes_pack8_mod': 1, 'bytes_pack16be_mod': 2, 'bytes_pack32be_mod': 4}[lf['op']]
+                if byte_cap < pw or not _is_error_free_val(lf['args'][0]):
+                    return None
+                const_sum += pw
+                max_sum += pw
+            elif isinstance(lf, dict) and 'var' in lf and lf['var'] in byte_vars:
+                bi = byte_vars.index(lf['var'])
+                max_sum += bvar_caps[bi]
+                dyn_leaves.append(('bvar', bi))
+            elif isinstance(lf, dict) and 'event' in lf:
+                max_sum += byte_cap
+                dyn_leaves.append(('ev', lf))
+            elif isinstance(lf, dict) and lf.get('op') == 'bytes_slice':
+                sb, soff, sln = lf['args']
+                cv_off = _fold_eval_const(soff, byte_cap)
+                cv_len = _fold_eval_const(sln, byte_cap)
+                if type(cv_off) is not int or cv_off < 0 or type(cv_len) is not int or cv_len < 0:
+                    return None
+                if isinstance(sb, dict) and 'var' in sb and sb['var'] in byte_vars:
+                    bcap_s = bvar_caps[byte_vars.index(sb['var'])]
+                elif isinstance(sb, dict) and 'event' in sb:
+                    bcap_s = byte_cap
+                elif isinstance(sb, dict) and 'bytes' in sb and len(sb['bytes']) <= byte_cap:
+                    bcap_s = len(sb['bytes'])
+                else:
+                    return None
+                max_sum += min(cv_len, bcap_s)
+                dyn_leaves.append(('ast', lf))
+            else:
+                return None
+            if max_sum > byte_cap:
+                return None
+        return (const_sum, dyn_leaves)
+
     def exp_builder():
         counts = Counter()
         expr_keys = {}
@@ -488,6 +616,25 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             if isinstance(off0, dict) and off2 == {'op': 'add', 'args': [off0, 2]}:
                 return (buf0, off0)
             return None
+
+        def _render_concat_len(concat_node, event):
+            parts = _try_concat_len_parts(concat_node)
+            if parts is None:
+                return None
+            const_sum, dyn_leaves = parts
+            terms = []
+            if const_sum or not dyn_leaves:
+                terms.append(integer(const_sum))
+            for kind, payload in dyn_leaves:
+                if kind == 'bvar':
+                    terms.append(f'((int64_t)m->blen[{payload}])')
+                elif kind == 'ev':
+                    terms.append(f'((int64_t)({render_expr(payload, event)}).len)')
+                else:
+                    terms.append(f'((int64_t)({render_expr(payload, event)}).len)')
+            if len(terms) == 1:
+                return terms[0]
+            return '(' + ' + '.join(terms) + ')'
 
         def concat_leaf_strs(leaves, event):
             # Merge adjacent static byte slices at emit time without mutating AST structure.
@@ -571,7 +718,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
 
             op = e['op']
             if op == 'bytes_concat':
-                leaves = raw_concat_leaves(e)
+                leaves = _raw_concat_leaves(e)
                 non_empty = [
                     lf for lf in leaves
                     if not (isinstance(lf, dict) and 'bytes' in lf and len(lf['bytes']) == 0)
@@ -583,6 +730,20 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 if len(non_empty) >= 2:
                     return render_concat_leaves(non_empty, event)
                 return render_concat_leaves(leaves, event)
+            if op == 'ite':
+                pm = _match_pow2_mod_chain(e)
+                if pm is not None:
+                    return f'({render_expr(pm[0], event)} & INT64_C({pm[1]}))'
+                sg = _match_sub_if_ge(e)
+                if sg is not None:
+                    return f'fsa_sub_if_ge({render_expr(sg[0], event)}, {integer(sg[1])})'
+            if op == 'bytes_len':
+                arg0 = e['args'][0]
+                if isinstance(arg0, dict) and arg0.get('op') == 'bytes_concat':
+                    if planning or expr_keys.get((id(arg0), event)) not in shared:
+                        cl = _render_concat_len(arg0, event)
+                        if cl is not None:
+                            return cl
             if op == 'add':
                 m32 = match_u32be_raw(e)
                 if m32 is not None:
@@ -614,7 +775,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 arg0 = e['args'][0]
                 if isinstance(arg0, dict) and arg0.get('op') == 'bytes_concat':
                     if planning or expr_keys.get((id(arg0), event)) not in shared:
-                        return _csum_strs_c(concat_leaf_strs(raw_concat_leaves(arg0), event))
+                        return _csum_strs_c(concat_leaf_strs(_raw_concat_leaves(arg0), event))
             args = [render_expr(x, event) for x in e['args']]
             if op in ('eq', 'ne') and infer(e['args'][0], model, event) == 'bytes':
                 fn = f'fsa_slice_eq({args[0]}, {args[1]})'
@@ -694,16 +855,16 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         for inv in model['invariants']:
             render_expr(inv['assert'], None)
 
-        min_expr_len = 64
+        min_expr_len = 48
         planning = False
         candidates = sorted((k for k, n in counts.items() if n >= 2),
                             key=lambda k: (ast_sizes[k], k))
         for k in candidates:
             e, ev = reps[k]
-            if ast_sizes[k] < 4:
+            if ast_sizes[k] < 3:
                 continue
             body_after_sub = expand(e, ev)
-            if len(body_after_sub) >= min_expr_len or (counts[k] >= 3 and len(body_after_sub) >= 44):
+            if len(body_after_sub) >= min_expr_len or (counts[k] >= 3 and len(body_after_sub) >= 32):
                 shared[k] = f'{pfx}_expr_{len(shared)}'
                 shared_bodies[k] = body_after_sub
 
@@ -712,17 +873,12 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 return None
             return shared.get(expr_keys.get((id(e), event)))
 
-        return render_expr, shared, shared_bodies, ast_helper_for
+        return render_expr, shared, shared_bodies, ast_helper_for, reps
 
-    exp, shared_helpers, shared_bodies, ast_to_helper = exp_builder()
+    exp, shared_helpers, shared_bodies, ast_to_helper, shared_reps = exp_builder()
 
     # Anti-unification template outliner for large strict expression skeletons (e.g. packet framing)
     def build_templates():
-        def raw_concat_leaves_t(node):
-            if isinstance(node, dict) and node.get('op') == 'bytes_concat':
-                return raw_concat_leaves_t(node['args'][0]) + raw_concat_leaves_t(node['args'][1])
-            return [node]
-
         def is_leaf_t(node):
             return not (isinstance(node, dict) and 'op' in node)
 
@@ -786,6 +942,12 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             if op_tag.startswith('pack_at_'):
                 _, _, w_s, k_s = op_tag.split('_')
                 return _render_pack_at_c(int(w_s), int(k_s), args_c[0])
+            if op_tag.startswith('bitand_'):
+                mask = int(op_tag.split('_', 1)[1])
+                return f'({args_c[0]} & INT64_C({mask}))'
+            if op_tag.startswith('sub_if_ge_'):
+                cval = int(op_tag.split('_', 3)[3])
+                return f'fsa_sub_if_ge({args_c[0]}, {integer(cval)})'
             if op_tag == 'bytes_at_or_zero':
                 return f'fsa_rt_at(rt, {args_c[0]}, {args_c[1]})'
             if op_tag == 'bytes_pack8_mod':
@@ -860,21 +1022,76 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             if not (isinstance(e, dict) and 'op' in e):
                 ctype = 'fsa_slice_t' if infer(e, model, event) == 'bytes' else 'int64_t'
                 return (ctype, 'leaf', (), plain_leaf_c(e, event), 1, e, event)
+            cval = _fold_eval_const(e, byte_cap)
+            if cval is not None:
+                if type(cval) is bool:
+                    return ('int64_t', 'leaf', (), '1' if cval else '0', 1, e, event)
+                if type(cval) is int:
+                    return ('int64_t', 'leaf', (), integer(cval), 1, e, event)
+                if isinstance(cval, tuple):
+                    sym = intern_byte_lit(cval)
+                    cs = 'fsa_slice_make(NULL, 0U)' if sym is None else f'fsa_slice_make({sym}, {len(cval)}U)'
+                    return ('fsa_slice_t', 'leaf', (), cs, 1, e, event)
             op = e['op']
             if op == 'bytes_concat':
-                leaves = raw_concat_leaves_t(e)
-                non_empty = [
-                    lf for lf in leaves
-                    if not (isinstance(lf, dict) and 'bytes' in lf and len(lf['bytes']) == 0)
-                ]
-                if len(non_empty) == 0:
+                leaves = _raw_concat_leaves(e)
+                items = []
+                for lf in leaves:
+                    cv = _fold_eval_const(lf, byte_cap)
+                    if isinstance(cv, tuple):
+                        if not cv:
+                            continue
+                        if items and isinstance(items[-1], tuple) and len(items[-1]) + len(cv) <= byte_cap:
+                            items[-1] = items[-1] + cv
+                        else:
+                            items.append(cv)
+                    else:
+                        items.append(lf)
+                if not items:
                     return ('fsa_slice_t', 'leaf', (), 'fsa_slice_make(NULL, 0U)', 1, e, event)
-                if len(non_empty) == 1 and isinstance(non_empty[0], dict) and ('var' in non_empty[0] or 'bytes' in non_empty[0]):
-                    return build_ctree(non_empty[0], event)
-                use_leaves = non_empty if len(non_empty) >= 2 else leaves
-                ch = tuple(build_ctree(lf, event) for lf in use_leaves)
+                ch_list = []
+                for it in items:
+                    if isinstance(it, tuple):
+                        sym = intern_byte_lit(it)
+                        cs = 'fsa_slice_make(NULL, 0U)' if sym is None else f'fsa_slice_make({sym}, {len(it)}U)'
+                        ch_list.append(('fsa_slice_t', 'leaf', (), cs, 1, None, event))
+                    else:
+                        ch_list.append(build_ctree(it, event))
+                if len(ch_list) == 1 and (isinstance(items[0], tuple) or (isinstance(items[0], dict) and 'var' in items[0])):
+                    return ch_list[0]
+                ch = tuple(ch_list)
                 ec = apply_strict_op('concat_n', [x[3] for x in ch])
                 return ('fsa_slice_t', 'concat_n', ch, ec, 1 + sum(x[4] for x in ch), e, event)
+            if op == 'ite':
+                pm = _match_pow2_mod_chain(e)
+                if pm is not None:
+                    tag = f'bitand_{pm[1]}'
+                    ch = (build_ctree(pm[0], event),)
+                    return ('int64_t', tag, ch, apply_strict_op(tag, [ch[0][3]]), 1 + ch[0][4], e, event)
+                sg = _match_sub_if_ge(e)
+                if sg is not None:
+                    tag = f'sub_if_ge_{sg[1]}'
+                    ch = (build_ctree(sg[0], event),)
+                    return ('int64_t', tag, ch, apply_strict_op(tag, [ch[0][3]]), 1 + ch[0][4], e, event)
+            if op == 'bytes_len' and isinstance(e['args'][0], dict) and e['args'][0].get('op') == 'bytes_concat':
+                arg0 = e['args'][0]
+                if ast_to_helper(arg0, event) is None:
+                    parts = _try_concat_len_parts(arg0)
+                    if parts is not None:
+                        const_sum, dyn_leaves = parts
+                        term_nodes = []
+                        if const_sum or not dyn_leaves:
+                            term_nodes.append(('int64_t', 'leaf', (), integer(const_sum), 1, None, event))
+                        for kind, payload in dyn_leaves:
+                            if kind == 'bvar':
+                                term_nodes.append(('int64_t', 'leaf', (), f'((int64_t)m->blen[{payload}])', 1, None, event))
+                            else:
+                                sc = build_ctree(payload, event)
+                                term_nodes.append(('int64_t', 'bytes_len', (sc,), apply_strict_op('bytes_len', [sc[3]]), 1 + sc[4], None, event))
+                        cur = term_nodes[0]
+                        for tn in term_nodes[1:]:
+                            cur = ('int64_t', 'add_nf', (cur, tn), apply_strict_op('add_nf', [cur[3], tn[3]]), 1 + cur[4] + tn[4], None, event)
+                        return (cur[0], cur[1], cur[2], cur[3], cur[4], e, event)
             if op == 'add':
                 m32 = match_u32_t(e)
                 if m32 is not None:
@@ -932,15 +1149,15 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             ec = apply_strict_op('concat_n', [x[3] for x in children_slice])
             return ('fsa_slice_t', 'concat_n', children_slice, ec, 1 + sum(x[4] for x in children_slice), None, ev)
 
-        def ctree_to_ttree(ct):
+        def ctree_to_ttree(ct, skip_root=False):
             # TTree: (ctype, op_tag, children_tuple, c_str, depth)
-            if ct[5] is not None:
+            if not skip_root and ct[5] is not None:
                 hname = ast_to_helper(ct[5], ct[6])
                 if hname is not None:
                     return (ct[0], 'leaf', (), f'{hname}(m, ev, rt)', 1)
             if ct[1] == 'leaf' or not ct[2]:
                 return (ct[0], 'leaf', (), ct[3], 1)
-            ch = tuple(ctree_to_ttree(x) for x in ct[2])
+            ch = tuple(ctree_to_ttree(x, False) for x in ct[2])
             ec_s = apply_strict_op(ct[1], [x[3] for x in ch]) if not ct[1].startswith('emit:') else ct[3]
             return (ct[0], ct[1], ch, ec_s, 1 + max(x[4] for x in ch))
 
@@ -951,7 +1168,8 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
 
             def visit(tt, is_strict):
                 c_s = tt[3]
-                if tt[1] != 'leaf' and tt[2]:
+                is_hoistable_leaf = (tt[1] == 'leaf' and c_s.endswith('(m, ev, rt)'))
+                if (tt[1] != 'leaf' and tt[2]) or is_hoistable_leaf:
                     total_cnt[c_s] += 1
                     if is_strict:
                         strict_set.add(c_s)
@@ -966,7 +1184,10 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 visit(rt, True)
 
             chosen = sorted(
-                (cs for cs in strict_set if total_cnt[cs] >= 2 and len(cs) >= 28),
+                (
+                    cs for cs in strict_set
+                    if total_cnt[cs] >= 2 and (len(cs) >= 28 or (info[cs][1] == 'leaf' and len(cs) >= 20))
+                ),
                 key=lambda cs: (info[cs][4], len(cs), cs),
             )
             if not chosen:
@@ -984,8 +1205,13 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             cse_decls = []
             for cs in chosen:
                 tt = info[cs]
-                body_sub = apply_strict_op(tt[1], [render_sub(x) for x in tt[2]])
-                if len(body_sub) < 24:
+                if tt[1] == 'leaf' or not tt[2]:
+                    body_sub = tt[3]
+                    min_sub = 20
+                else:
+                    body_sub = apply_strict_op(tt[1], [render_sub(x) for x in tt[2]])
+                    min_sub = 24
+                if len(body_sub) < min_sub:
                     continue
                 vname = f'_tcse_{len(cse_decls)}'
                 cse_decls.append(f'    {tt[0]} {vname} = {body_sub};')
@@ -1003,12 +1229,12 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                     k_rem = param_keys.pop()
                     del param_map[k_rem]
 
-            def walk(grp):
+            def walk(grp, is_root=False):
                 # Returns (TTree, fixed_nodes)
                 c0 = grp[0][0]
                 op0 = grp[0][1]
-                if not op0.startswith('emit:') and len({g[3] for g in grp}) == 1:
-                    return ctree_to_ttree(grp[0]), grp[0][4]
+                if not is_root and not op0.startswith('emit:') and len({g[3] for g in grp}) == 1:
+                    return ctree_to_ttree(grp[0], False), grp[0][4]
                 if op0.startswith('emit:') and all(g[1] == op0 for g in grp):
                     m = len(grp[0][2])
                     res = [walk([g[2][i] for g in grp]) for i in range(m)]
@@ -1068,7 +1294,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                     pid = param_map[sig]
                 return (c0, 'leaf', (), f'_p{pid}', 1), 0
 
-            body_tt, fixed_nodes = walk(trees)
+            body_tt, fixed_nodes = walk(trees, is_root=True)
             return body_tt, fixed_nodes, param_specs
 
         # 1. Cluster whole emit actions first
@@ -1134,23 +1360,34 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 arg_nodes = [ps[1][pos_k] for ps in cur_pspecs]
                 etmpl_calls[ok_k] = (etname, param_types, arg_nodes)
 
-        # 2. Cluster remaining standalone guard/set/emit expressions
+        # 2. Cluster remaining standalone guard/set/emit expressions and shared expr_N helpers
         occ = []
         for r in model['transitions']:
             ev = r['event']
+            if ast_to_helper(r['guard'], ev) is None:
+                tr = build_ctree(r['guard'], ev)
+                if tr[4] >= 14:
+                    occ.append((('val', (id(r['guard']), ev)), tr))
             for act in r['actions']:
                 k, p = next(iter(act.items()))
                 if k == 'set':
-                    tr = build_ctree(p['value'], ev)
-                    if tr[4] >= 14:
-                        occ.append(((id(p['value']), ev), tr))
+                    if ast_to_helper(p['value'], ev) is None:
+                        tr = build_ctree(p['value'], ev)
+                        if tr[4] >= 14:
+                            occ.append((('val', (id(p['value']), ev)), tr))
                 elif k in ('emit', 'emit_if'):
                     for val_e in p['fields'].values():
                         if (id(val_e), ev) in covered_val_keys:
                             continue
-                        tr = build_ctree(val_e, ev)
-                        if tr[4] >= 14:
-                            occ.append(((id(val_e), ev), tr))
+                        if ast_to_helper(val_e, ev) is None:
+                            tr = build_ctree(val_e, ev)
+                            if tr[4] >= 14:
+                                occ.append((('val', (id(val_e), ev)), tr))
+        for k_expr in shared_helpers:
+            e_expr, ev_expr = shared_reps[k_expr]
+            tr = build_ctree(e_expr, ev_expr)
+            if tr[4] >= 12:
+                occ.append((('expr', k_expr), tr))
 
         seen_occ = set()
         by_exact = defaultdict(list)
@@ -1164,6 +1401,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         used_idx = set()
         tmpl_defs = []
         tmpl_calls = {}
+        expr_tmpl_calls = {}
         for i, (okey_i, tr_i) in enumerate(uniq_occ):
             if i in used_idx:
                 continue
@@ -1197,11 +1435,21 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             for pos_k, idx in enumerate(cluster_indices):
                 used_idx.add(idx)
                 arg_nodes = [ps[1][pos_k] for ps in cur_pspecs]
-                for ok_k, _ in by_exact[uniq_occ[idx][1][3]]:
-                    tmpl_calls[ok_k] = (tname, param_types, arg_nodes)
-        return tmpl_defs, tmpl_calls, etmpl_defs, etmpl_calls
+                for ok_tag, _ in by_exact[uniq_occ[idx][1][3]]:
+                    occ_kind, occ_key = ok_tag
+                    if occ_kind == 'val':
+                        tmpl_calls[occ_key] = (tname, param_types, arg_nodes)
+                    else:
+                        expr_tmpl_calls[occ_key] = (tname, param_types, arg_nodes)
 
-    tmpl_defs, tmpl_calls, etmpl_defs, etmpl_calls = build_templates()
+        def cse_expr_body(e_expr, ev_expr):
+            tt = ctree_to_ttree(build_ctree(e_expr, ev_expr), skip_root=True)
+            cdecls, rstrs = cse_ttree_roots([tt])
+            return cdecls, rstrs[0]
+
+        return tmpl_defs, tmpl_calls, etmpl_defs, etmpl_calls, expr_tmpl_calls, cse_expr_body
+
+    tmpl_defs, tmpl_calls, etmpl_defs, etmpl_calls, expr_tmpl_calls, cse_expr_body = build_templates()
 
     def render_tmpl_arg(arg_ct):
         if arg_ct[5] is not None:
@@ -1549,11 +1797,14 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         if len(init_bytes) > bcap_i:
             raise Unsupported(f'Initial byte variable {n} exceeds byte_cap={bcap_i}')
         if init_bytes:
-            raw = ','.join(str(x) for x in init_bytes)
-            c.append(
-                f'    {pfx}_assign_bvar(rt, m, {bi}, '
-                f'fsa_slice_make((const uint8_t[]){{{raw}}}, {len(init_bytes)}U));'
-            )
+            if all(b == 0 for b in init_bytes):
+                c.append(f'    m->blen[{bi}] = {len(init_bytes)}U;')
+            else:
+                raw = ','.join(str(x) for x in init_bytes)
+                c.append(
+                    f'    {pfx}_assign_bvar(rt, m, {bi}, '
+                    f'fsa_slice_make((const uint8_t[]){{{raw}}}, {len(init_bytes)}U));'
+                )
     c.append('    if (err) return -err;')
     c.append(f'#if {PFX}_CHECK_INVARIANTS || !defined(FSA_SYSTEM_MODULE)')
     c.append(f'    return {pfx}_check_invariants(m);')
@@ -1609,7 +1860,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                     params.append(f'uint32_t a{j}')
                 else:
                     params.append(f'int64_t a{j}')
-            c.append(f'static void {hname}({", ".join(params)}) {{')
+            c.append(f'static FSA_SIZE_NOINLINE void {hname}({", ".join(params)}) {{')
             c.append('    if (*ec->rt->err) return;')
             c.append(f'    {pfx}_pending_emit_t *pe = &ec->emits[(*ec->nemits)++];')
             c.append(f'    pe->msg_id = {mid};')
@@ -1631,7 +1882,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             eparams = [
                 f'const {pfx}_machine_t *m', 'const fsa_val_t *ev', f'{pfx}_emit_ctx_t *ec',
             ] + [f'{pt} _p{pid}' for pid, pt in enumerate(ptypes)]
-            c.append(f'static void {etname}({", ".join(eparams)}) {{')
+            c.append(f'static FSA_SIZE_NOINLINE void {etname}({", ".join(eparams)}) {{')
             c.append('    const fsa_rt_ctx_t *rt = ec->rt;')
             voids = ['(void)m;', '(void)ev;', '(void)rt;'] + [f'(void)_p{pid};' for pid in range(len(ptypes))]
             c.append('    ' + ' '.join(voids))
@@ -1835,11 +2086,15 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 if has_rt_ec:
                     ulines.append('    if (*rt->err) return 0;')
             zidx = None
+            tzidx = None
             if k == 'set' and not pre_t and name not in byte_vars and val_c in ('0', 'INT64_C(0)') and si < 256:
                 zidx = si
-            units.append((outlinable, tuple(ulines), zidx))
+            elif k == 'cancel':
+                tzidx = ti
+            units.append((outlinable, tuple(ulines), zidx, tzidx))
 
         # Coalesce runs of >= 4 consecutive pure scalar zero writes into fsa_zero_svars()
+        # and full all-timer cancel runs (when nt >= 4) into memset(m->active, 0, sizeof(m->active)).
         coalesced = []
         ui = 0
         while ui < len(units):
@@ -1850,6 +2105,16 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 if uj - ui >= 4:
                     zbytes = ', '.join(str(units[uk][2]) + 'U' for uk in range(ui, uj))
                     coalesced.append((True, (f'    {{ static const uint8_t _z[] = {{ {zbytes} }}; fsa_zero_svars(m->v, _z, sizeof(_z)); }}',)))
+                else:
+                    for uk in range(ui, uj):
+                        coalesced.append((units[uk][0], units[uk][1]))
+                ui = uj
+            elif units[ui][3] is not None and nt >= 4:
+                uj = ui
+                while uj < len(units) and units[uj][3] is not None:
+                    uj += 1
+                if {units[uk][3] for uk in range(ui, uj)} == set(range(nt)):
+                    coalesced.append((True, ('    memset(m->active, 0, sizeof(m->active));',)))
                 else:
                     for uk in range(ui, uj):
                         coalesced.append((units[uk][0], units[uk][1]))
@@ -1867,6 +2132,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         rule_spec_idx.append(spec_index[skey])
 
     # Greedy contiguous action-block outlining over all action units (including emits)
+    act_blk_defs = []
     for b_idx in range(64):
         seq_occ = defaultdict(list)
         for uid, (_, units_list) in enumerate(unique_specs):
@@ -1912,19 +2178,10 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             break
         bfn = f'{pfx}_act_blk_{b_idx}'
         if max_emits > 0:
-            c.append(f'static int {bfn}({pfx}_machine_t *m, const fsa_val_t *ev, {pfx}_emit_ctx_t *ec) {{')
-            c.append('    const fsa_rt_ctx_t *rt = ec->rt;')
-            c.append('    (void)m; (void)ev; (void)ec; (void)rt;')
             call_unit = (True, (f'    if (!{bfn}(m, ev, ec)) return 0;',))
         else:
-            c.append(f'static int {bfn}({pfx}_machine_t *m, const fsa_val_t *ev, const fsa_rt_ctx_t *rt) {{')
-            c.append('    (void)m; (void)ev; (void)rt;')
             call_unit = (True, (f'    if (!{bfn}(m, ev, rt)) return 0;',))
-        for _, ulines in best_seq:
-            c.extend(ulines)
-        c.append('    return *rt->err == FSA_OK;')
-        c.append('}')
-        c.append('')
+        act_blk_defs.append((bfn, list(best_seq)))
         L = len(best_seq)
         for spec in unique_specs:
             old_u = spec[1]
@@ -1938,6 +2195,43 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                     new_u.append(old_u[k])
                     k += 1
             spec[1] = new_u
+
+    def _coalesce_rep_calls(units_list):
+        out = []
+        i = 0
+        n = len(units_list)
+        while i < n:
+            u = units_list[i]
+            j = i + 1
+            if u[0] and len(u[1]) == 1 and f'{pfx}_act_blk_' in u[1][0]:
+                while j < n and units_list[j] == u:
+                    j += 1
+            cnt = j - i
+            if cnt >= 3:
+                stmt = u[1][0].strip()
+                out.append((True, (f'    for (int _rep = 0; _rep < {cnt}; _rep++) {stmt}',)))
+                i = j
+            else:
+                out.append(u)
+                i += 1
+        return out
+
+    for bfn, bseq in act_blk_defs:
+        if max_emits > 0:
+            c.append(f'static FSA_SIZE_NOINLINE int {bfn}({pfx}_machine_t *m, const fsa_val_t *ev, {pfx}_emit_ctx_t *ec) {{')
+            c.append('    const fsa_rt_ctx_t *rt = ec->rt;')
+            c.append('    (void)m; (void)ev; (void)ec; (void)rt;')
+        else:
+            c.append(f'static FSA_SIZE_NOINLINE int {bfn}({pfx}_machine_t *m, const fsa_val_t *ev, const fsa_rt_ctx_t *rt) {{')
+            c.append('    (void)m; (void)ev; (void)rt;')
+        for _, ulines in _coalesce_rep_calls(bseq):
+            c.extend(ulines)
+        c.append('    return *rt->err == FSA_OK;')
+        c.append('}')
+        c.append('')
+
+    for spec in unique_specs:
+        spec[1] = _coalesce_rep_calls(spec[1])
 
     if unique_specs:
         c.append(
@@ -2398,49 +2692,78 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     # Emit only transitively referenced shared_helpers plus parameterized templates
     fname_to_key = {fn: k for k, fn in shared_helpers.items()}
     key_to_body = dict(shared_bodies)
+    expr_tmpl_rendered = {}
+    for k_et, (tname, ptypes, arg_cts) in expr_tmpl_calls.items():
+        expr_tmpl_rendered[k_et] = (tname, ptypes, [render_tmpl_arg(a) for a in arg_cts])
+
     expr_call_pat = re.compile(rf'\b({re.escape(pfx)}_expr_\d+)\(m, ev, rt\)')
+    tmpl_call_pat = re.compile(rf'\b({re.escape(pfx)}_tmpl_\d+)\(')
 
-    def _helper_closure(seed_text):
-        found = set(expr_call_pat.findall(seed_text))
-        work = list(found)
-        while work:
-            cur_fn = work.pop()
-            if cur_fn in fname_to_key:
-                btxt = key_to_body[fname_to_key[cur_fn]]
-                for ref_fn in expr_call_pat.findall(btxt):
-                    if ref_fn not in found:
-                        found.add(ref_fn)
-                        work.append(ref_fn)
-        return found
+    def _helper_body_text(k):
+        if k in expr_tmpl_rendered:
+            tname, _, arg_strs = expr_tmpl_rendered[k]
+            return '\n'.join(arg_strs) + f'\n{tname}('
+        return key_to_body[k]
 
-    # Prune 1-caller shared_helpers bottom-up whose inlined body remains compact (<= 240 chars).
+    def _full_closure(seed_text, tmpl_map):
+        found_expr = set(expr_call_pat.findall(seed_text))
+        found_tmpl = set(tmpl_call_pat.findall(seed_text))
+        work_expr = list(found_expr)
+        work_tmpl = list(found_tmpl)
+        while work_expr or work_tmpl:
+            while work_expr:
+                cur_fn = work_expr.pop()
+                if cur_fn in fname_to_key:
+                    btxt = _helper_body_text(fname_to_key[cur_fn])
+                    for ref_fn in expr_call_pat.findall(btxt):
+                        if ref_fn not in found_expr:
+                            found_expr.add(ref_fn)
+                            work_expr.append(ref_fn)
+                    for ref_tm in tmpl_call_pat.findall(btxt):
+                        if ref_tm not in found_tmpl:
+                            found_tmpl.add(ref_tm)
+                            work_tmpl.append(ref_tm)
+            while work_tmpl:
+                cur_tm = work_tmpl.pop()
+                if cur_tm in tmpl_map:
+                    ttxt = tmpl_map[cur_tm]
+                    for ref_fn in expr_call_pat.findall(ttxt):
+                        if ref_fn not in found_expr:
+                            found_expr.add(ref_fn)
+                            work_expr.append(ref_fn)
+        return found_expr, found_tmpl
+
+    # Prune 1-caller shared_helpers bottom-up whose inlined body remains compact.
     for _pass in range(32):
-        tmpl_text_cur = (
-            '\n'.join('\n'.join(cd) + '\n' + tb for _, _, _, cd, tb in tmpl_defs)
-            + '\n'
-            + '\n'.join('\n'.join(cd) + '\n' + '\n'.join(fbs) for _, _, _, cd, fbs in etmpl_defs)
-        )
-        all_live_pre = _helper_closure('\n'.join(c[shared_insert_idx:]) + '\n' + tmpl_text_cur)
+        tmpl_map_cur = {
+            tname: '\n'.join(cd) + '\n' + tb
+            for tname, _, _, cd, tb in tmpl_defs
+        }
+        etmpl_text_cur = '\n'.join('\n'.join(cd) + '\n' + '\n'.join(fbs) for _, _, _, cd, fbs in etmpl_defs)
+        all_live_pre, all_tmpls_pre = _full_closure('\n'.join(c[shared_insert_idx:]) + '\n' + etmpl_text_cur, tmpl_map_cur)
         ref_counts = Counter()
         for idx_line in range(shared_insert_idx, len(c)):
             for mfn in expr_call_pat.findall(c[idx_line]):
                 ref_counts[mfn] += 1
-        for mfn in expr_call_pat.findall(tmpl_text_cur):
+        for mfn in expr_call_pat.findall(etmpl_text_cur):
             ref_counts[mfn] += 1
+        for tm_name in all_tmpls_pre:
+            for mfn in expr_call_pat.findall(tmpl_map_cur[tm_name]):
+                ref_counts[mfn] += 1
         for fn in all_live_pre:
             if fn in fname_to_key:
-                for mfn in expr_call_pat.findall(key_to_body[fname_to_key[fn]]):
+                for mfn in expr_call_pat.findall(_helper_body_text(fname_to_key[fn])):
                     ref_counts[mfn] += 1
 
         one_call = {
             fn for fn in all_live_pre
             if ref_counts[fn] == 1 and fn in fname_to_key
+            and fname_to_key[fn] not in expr_tmpl_rendered
             and len(key_to_body[fname_to_key[fn]]) <= 320
             and f'{fn}(' not in key_to_body[fname_to_key[fn]]
         }
         if not one_call:
             break
-        # Bottom-up: only inline helpers that do not themselves call another 1-caller candidate in this wave.
         inline_map = {
             fn: key_to_body[fname_to_key[fn]]
             for fn in one_call
@@ -2463,25 +2786,56 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             etmpl_defs[ei_idx] = (etname, mid, ptypes, [_sub_inline(x) for x in cd], [_sub_inline(x) for x in fbs])
         for k_fn in list(all_live_pre):
             if k_fn not in inline_map and k_fn in fname_to_key:
-                key_to_body[fname_to_key[k_fn]] = _sub_inline(key_to_body[fname_to_key[k_fn]])
+                kk = fname_to_key[k_fn]
+                if kk in expr_tmpl_rendered:
+                    tn, pts, astrs = expr_tmpl_rendered[kk]
+                    expr_tmpl_rendered[kk] = (tn, pts, [_sub_inline(x) for x in astrs])
+                else:
+                    key_to_body[kk] = _sub_inline(key_to_body[kk])
 
     shared_bodies = key_to_body
+    # Prepare rendered helper items (local CSE inside surviving expr_N with repeated expr_K calls)
+    helper_rendered = {}
+    for k, fn in shared_helpers.items():
+        if k in expr_tmpl_rendered:
+            tname, ptypes, arg_strs = expr_tmpl_rendered[k]
+            decls = [f'    {pt} _tp_{pid} = {ac};' for pid, (pt, ac) in enumerate(zip(ptypes, arg_strs))]
+            targs = ['m', 'ev', 'rt'] + [f'_tp_{pid}' for pid in range(len(ptypes))]
+            helper_rendered[fn] = ('', decls, f'{tname}({", ".join(targs)})')
+        else:
+            body = shared_bodies[k]
+            ex_calls = expr_call_pat.findall(body)
+            cdecls = []
+            if len(ex_calls) > len(set(ex_calls)):
+                e_orig, ev_orig = shared_reps[k]
+                cdecls, rbody = cse_expr_body(e_orig, ev_orig)
+                if cdecls:
+                    body = rbody
+            noinl = 'FSA_SIZE_NOINLINE ' if (cdecls or len(body) >= 96) else ''
+            helper_rendered[fn] = (noinl, cdecls, body)
+
     inv_text = '\n'.join(c[shared_insert_idx:inv_end_idx])
     non_inv_text = '\n'.join(c[inv_end_idx:])
-    tmpl_text = (
-        '\n'.join('\n'.join(cd) + '\n' + tb for _, _, _, cd, tb in tmpl_defs)
-        + '\n'
-        + '\n'.join('\n'.join(cd) + '\n' + '\n'.join(fbs) for _, _, _, cd, fbs in etmpl_defs)
-    )
-    always_live = _helper_closure(non_inv_text + '\n' + tmpl_text)
-    all_live = always_live | _helper_closure(inv_text)
+    etmpl_text = '\n'.join('\n'.join(cd) + '\n' + '\n'.join(fbs) for _, _, _, cd, fbs in etmpl_defs)
+    tmpl_map_final = {
+        tname: '\n'.join(cd) + '\n' + tb
+        for tname, _, _, cd, tb in tmpl_defs
+    }
+    always_live, always_tmpls = _full_closure(non_inv_text + '\n' + etmpl_text, tmpl_map_final)
+    all_live_exprs, all_tmpls = _full_closure(inv_text, tmpl_map_final)
+    all_live = always_live | all_live_exprs
     inv_only = all_live - always_live
+    inv_only_tmpls = all_tmpls - always_tmpls
 
-    always_scope_text = non_inv_text + '\n' + tmpl_text + '\n' + '\n'.join(
-        shared_bodies[fname_to_key[fn]] for fn in always_live if fn in fname_to_key
+    always_scope_text = (
+        non_inv_text + '\n' + etmpl_text + '\n'
+        + '\n'.join(tmpl_map_final[t] for t in always_tmpls if t in tmpl_map_final) + '\n'
+        + '\n'.join('\n'.join(helper_rendered[fn][1]) + '\n' + helper_rendered[fn][2] for fn in always_live if fn in helper_rendered)
     )
-    inv_scope_text = inv_text + '\n' + '\n'.join(
-        shared_bodies[fname_to_key[fn]] for fn in inv_only if fn in fname_to_key
+    inv_scope_text = (
+        inv_text + '\n'
+        + '\n'.join(tmpl_map_final[t] for t in inv_only_tmpls if t in tmpl_map_final) + '\n'
+        + '\n'.join('\n'.join(helper_rendered[fn][1]) + '\n' + helper_rendered[fn][2] for fn in inv_only if fn in helper_rendered)
     )
 
     bvar_helper_lines = []
@@ -2530,41 +2884,68 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 lit_lines.append(f'static const uint8_t {sym}[{len(vals)}] = {{ {raw} }};')
             lit_lines.append('#endif')
 
-    helper_lines = lit_lines + bvar_helper_lines
+    # Emit forward declarations for live templates so expr_N bodies can call them
+    tmpl_fwd_always = []
+    tmpl_fwd_inv = []
+    tmpl_def_always = []
+    tmpl_def_inv = []
+    live_tmpl_count = 0
+    for tname, rtype, ptypes, cse_decls, tbody in tmpl_defs:
+        if tname not in always_tmpls and tname not in inv_only_tmpls:
+            continue
+        live_tmpl_count += 1
+        tparams = [
+            f'const {pfx}_machine_t *m', 'const fsa_val_t *ev', 'const fsa_rt_ctx_t *rt',
+        ] + [f'{pt} _p{pid}' for pid, pt in enumerate(ptypes)]
+        fwd = f'static FSA_SIZE_NOINLINE {rtype} {tname}({", ".join(tparams)});'
+        defn = [f'static FSA_SIZE_NOINLINE {rtype} {tname}({", ".join(tparams)}) {{']
+        voids = ['(void)m;', '(void)ev;', '(void)rt;'] + [f'(void)_p{pid};' for pid in range(len(ptypes))]
+        defn.append('    ' + ' '.join(voids))
+        defn.extend(cse_decls)
+        defn.append(f'    return {tbody};')
+        defn.append('}')
+        if tname in always_tmpls:
+            tmpl_fwd_always.append(fwd)
+            tmpl_def_always.extend(defn)
+        else:
+            tmpl_fwd_inv.append(fwd)
+            tmpl_def_inv.extend(defn)
+
+    helper_lines = lit_lines + bvar_helper_lines + tmpl_fwd_always
+    if tmpl_fwd_inv:
+        helper_lines.append(f'#if {PFX}_CHECK_INVARIANTS || !defined(FSA_SYSTEM_MODULE)')
+        helper_lines.extend(tmpl_fwd_inv)
+        helper_lines.append('#endif')
     live_helper_count = 0
 
-    def _emit_helper_item(kind, srep, fname):
-        body = shared_bodies[(kind, srep)]
+    def _emit_helper_item(kind, fname):
+        noinl, decls, body = helper_rendered[fname]
         helper_lines.append(
-            f'static {kind} {fname}(const {pfx}_machine_t *m, const fsa_val_t *ev, '
+            f'static {noinl}{kind} {fname}(const {pfx}_machine_t *m, const fsa_val_t *ev, '
             f'const fsa_rt_ctx_t *rt) {{'
         )
         helper_lines.append('    (void)m; (void)ev; (void)rt;')
+        helper_lines.extend(decls)
         helper_lines.append(f'    return {body};')
         helper_lines.append('}')
 
     for (kind, srep), fname in shared_helpers.items():
         if fname in always_live:
             live_helper_count += 1
-            _emit_helper_item(kind, srep, fname)
+            _emit_helper_item(kind, fname)
     if inv_only:
         helper_lines.append(f'#if {PFX}_CHECK_INVARIANTS || !defined(FSA_SYSTEM_MODULE)')
         for (kind, srep), fname in shared_helpers.items():
             if fname in inv_only:
                 live_helper_count += 1
-                _emit_helper_item(kind, srep, fname)
+                _emit_helper_item(kind, fname)
         helper_lines.append('#endif')
 
-    for tname, rtype, ptypes, cse_decls, tbody in tmpl_defs:
-        tparams = [
-            f'const {pfx}_machine_t *m', 'const fsa_val_t *ev', 'const fsa_rt_ctx_t *rt',
-        ] + [f'{pt} _p{pid}' for pid, pt in enumerate(ptypes)]
-        helper_lines.append(f'static {rtype} {tname}({", ".join(tparams)}) {{')
-        voids = ['(void)m;', '(void)ev;', '(void)rt;'] + [f'(void)_p{pid};' for pid in range(len(ptypes))]
-        helper_lines.append('    ' + ' '.join(voids))
-        helper_lines.extend(cse_decls)
-        helper_lines.append(f'    return {tbody};')
-        helper_lines.append('}')
+    helper_lines.extend(tmpl_def_always)
+    if tmpl_def_inv:
+        helper_lines.append(f'#if {PFX}_CHECK_INVARIANTS || !defined(FSA_SYSTEM_MODULE)')
+        helper_lines.extend(tmpl_def_inv)
+        helper_lines.append('#endif')
     if helper_lines:
         helper_lines.append('')
         c[shared_insert_idx:shared_insert_idx] = helper_lines
@@ -2585,7 +2966,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         'byte_pool_bytes': bpool_bytes if packed_bpool else nb * byte_cap,
         'timers': nt,
         'rules': len(model['transitions']),
-        'shared_helpers': live_helper_count + len(tmpl_defs),
+        'shared_helpers': live_helper_count + live_tmpl_count,
         'decision_tree_switches': sum(
             1 for k, r in buckets_se.items()
             if _partition_rules(r, constraints_by_rule, set())[0] == 'switch'

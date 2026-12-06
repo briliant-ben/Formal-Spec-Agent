@@ -583,7 +583,7 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
             return
         if not isinstance(rt, dict):
             return
-        if rt.get('kind') in ('singleton', 'broadcast', 'upsert'):
+        if rt.get('kind') in ('singleton', 'slot_index', 'broadcast', 'upsert', 'match', 'fork_from_match'):
             referenced_mids.add(rt['target'])
         elif rt.get('kind') in ('lookup', 'lookup_chain'):
             for a in rt.get('attempts', []):
@@ -730,59 +730,11 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         if mode == 'fork_from_match':
             if tmod['free_state'] is None:
                 raise ValueError(f'fork_from_match requires free_state on {tmid}')
-            fst = _state_enum_sym(tmod, tmod['free_state'])
+            fkey = _fork_sig(tmid, step_cfg)
+            fidx = fork_idx_map[fkey]
             c.append(f'{indent}    if (target_slot >= 0) {{')
-            c.append(f'{indent}        int child = -1;')
-            bk_var = step_cfg.get('backlog_var')
-            if bk_var:
-                bk_kind, bvi, _ = _var_sym(tmod, bk_var)
-                if bk_kind == 'bytes':
-                    raise ValueError(f'backlog_var {bk_var} must be scalar')
-                p_var = step_cfg.get('parent_slot_var')
-                if not p_var:
-                    raise ValueError('backlog_var requires parent_slot_var on fork_from_match')
-                _, pvi, _ = _var_sym(tmod, p_var)
-                bk_states = step_cfg.get('backlog_states') or []
-                if not bk_states:
-                    raise ValueError('backlog_var requires non-empty backlog_states on fork_from_match')
-                bk_cond = ' || '.join(f'bkc->state == {_state_enum_sym(tmod, s)}' for s in bk_states)
-                c.append(f'{indent}        int64_t bk_max = sys->m_{tmid}[target_slot].v[{bvi}];')
-                c.append(f'{indent}        int64_t bk_cur = 0;')
-                c.append(f'{indent}        for (int i = 0; i < {tcap}; i++) {{')
-                c.append(f'{indent}            const {tmod["prefix"]}_machine_t *bkc = &sys->m_{tmid}[i];')
-                c.append(f'{indent}            if (({bk_cond}) && bkc->v[{pvi}] == (int64_t)target_slot) bk_cur++;')
-                c.append(f'{indent}        }}')
-                c.append(f'{indent}        if (bk_cur < bk_max) {{')
-                c.append(f'{indent}            for (int i = 0; i < {tcap}; i++) {{')
-                c.append(f'{indent}                if (sys->m_{tmid}[i].state == {fst}) {{ child = i; break; }}')
-                c.append(f'{indent}            }}')
-                c.append(f'{indent}        }}')
-            else:
-                c.append(f'{indent}        for (int i = 0; i < {tcap}; i++) {{')
-                c.append(f'{indent}            if (sys->m_{tmid}[i].state == {fst}) {{ child = i; break; }}')
-                c.append(f'{indent}        }}')
-            c.append(f'{indent}        if (child >= 0) {{')
-            c.append(f'{indent}            {tmod["prefix"]}_init(&sys->m_{tmid}[child]);')
-            for cv in step_cfg.get('copy_vars', []):
-                ckind, cidx, _ = _var_sym(tmod, cv)
-                if ckind == 'bytes':
-                    c.append(f'{indent}            sys->m_{tmid}[child].blen[{cidx}] = sys->m_{tmid}[target_slot].blen[{cidx}];')
-                    c.append(f'{indent}            if (sys->m_{tmid}[child].blen[{cidx}] > 0U) {{')
-                    c.append(
-                        f'{indent}                memcpy({tmod["prefix"]}_bvar_ptr(&sys->m_{tmid}[child], {cidx}), '
-                        f'{tmod["prefix"]}_bvar_cptr(&sys->m_{tmid}[target_slot], {cidx}), sys->m_{tmid}[child].blen[{cidx}]);'
-                    )
-                    c.append(f'{indent}            }}')
-                else:
-                    c.append(f'{indent}            sys->m_{tmid}[child].v[{cidx}] = sys->m_{tmid}[target_slot].v[{cidx}];')
-            if step_cfg.get('parent_slot_var'):
-                _, pvi, _ = _var_sym(tmod, step_cfg['parent_slot_var'])
-                c.append(f'{indent}            sys->m_{tmid}[child].v[{pvi}] = (int64_t)target_slot;')
-            c.append(f'{indent}            target_slot = child;')
-            c.append(f'{indent}        }} else {{')
-            c.append(f'{indent}            target_slot = -1;')
-            c.append(f'{indent}            {matched_flag_var} = 1;')
-            c.append(f'{indent}        }}')
+            c.append(f'{indent}        target_slot = {pfx}_fork_{fidx}(sys, target_slot);')
+            c.append(f'{indent}        if (target_slot < 0) {matched_flag_var} = 1;')
             c.append(f'{indent}    }}')
 
         c.append(f'{indent}    if (target_slot >= 0) {{')
@@ -893,7 +845,108 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         else:
             raise ValueError(f'Unsupported route kind: {rk}')
 
-    # Emit shared upsert slot allocator/evictor helpers
+    # Emit shared upsert slot allocator/evictor and fork_from_match helpers
+    fork_idx_map = {}
+    fork_specs = []
+
+    def _fork_sig(tmid, step_cfg):
+        return (
+            tmid,
+            tuple(step_cfg.get('copy_vars', [])),
+            step_cfg.get('backlog_var') or '',
+            step_cfg.get('parent_slot_var') or '',
+            tuple(step_cfg.get('backlog_states') or []),
+        )
+
+    def _collect_fork_specs(rv):
+        if not rv:
+            return
+        rlist = rv if isinstance(rv, list) else [rv]
+        for item in rlist:
+            if item.get('kind') == 'fork_from_match' and item.get('target'):
+                sig = _fork_sig(item['target'], item)
+                if sig not in fork_idx_map:
+                    fork_idx_map[sig] = len(fork_specs)
+                    fork_specs.append((item['target'], item))
+            for att in item.get('attempts', []):
+                if att.get('kind') == 'fork_from_match' and att.get('target'):
+                    sig = _fork_sig(att['target'], att)
+                    if sig not in fork_idx_map:
+                        fork_idx_map[sig] = len(fork_specs)
+                        fork_specs.append((att['target'], att))
+            _collect_fork_specs(item.get('on_miss'))
+
+    for rv in routes.values():
+        _collect_fork_specs(rv)
+
+    for fidx, (tmid, step_cfg) in enumerate(fork_specs):
+        tmod = modules[tmid]
+        tcap = _cap_mac(tmid)
+        if tmod['free_state'] is None:
+            raise ValueError(f'fork_from_match requires free_state on {tmid}')
+        fst = _state_enum_sym(tmod, tmod['free_state'])
+        if tmod['optional']:
+            c.append(f'#if {_en_mac(tmid)}')
+        c.append(f'static FSA_SIZE_NOINLINE int {pfx}_fork_{fidx}({pfx}_system_t *sys, int target_slot) {{')
+        c.append('    int child = -1;')
+        bk_var = step_cfg.get('backlog_var')
+        if bk_var:
+            bk_kind, bvi, _ = _var_sym(tmod, bk_var)
+            if bk_kind == 'bytes':
+                raise ValueError(f'backlog_var {bk_var} must be scalar')
+            p_var = step_cfg.get('parent_slot_var')
+            if not p_var:
+                raise ValueError('backlog_var requires parent_slot_var on fork_from_match')
+            _, pvi, _ = _var_sym(tmod, p_var)
+            bk_states = step_cfg.get('backlog_states') or []
+            if not bk_states:
+                raise ValueError('backlog_var requires non-empty backlog_states on fork_from_match')
+            bk_cond = ' || '.join(f'bkc->state == {_state_enum_sym(tmod, s)}' for s in bk_states)
+            c.extend([
+                f'    int64_t bk_max = sys->m_{tmid}[target_slot].v[{bvi}];',
+                '    int64_t bk_cur = 0;',
+                f'    for (int i = 0; i < {tcap}; i++) {{',
+                f'        const {tmod["prefix"]}_machine_t *bkc = &sys->m_{tmid}[i];',
+                f'        if (({bk_cond}) && bkc->v[{pvi}] == (int64_t)target_slot) bk_cur++;',
+                '    }',
+                '    if (bk_cur < bk_max) {',
+                f'        for (int i = 0; i < {tcap}; i++) {{',
+                f'            if (sys->m_{tmid}[i].state == {fst}) {{ child = i; break; }}',
+                '        }',
+                '    }',
+            ])
+        else:
+            c.extend([
+                f'    for (int i = 0; i < {tcap}; i++) {{',
+                f'        if (sys->m_{tmid}[i].state == {fst}) {{ child = i; break; }}',
+                '    }',
+            ])
+        c.append('    if (child < 0) return -1;')
+        c.append(f'    {tmod["prefix"]}_init(&sys->m_{tmid}[child]);')
+        for cv in step_cfg.get('copy_vars', []):
+            ckind, cidx, _ = _var_sym(tmod, cv)
+            if ckind == 'bytes':
+                c.extend([
+                    f'    sys->m_{tmid}[child].blen[{cidx}] = sys->m_{tmid}[target_slot].blen[{cidx}];',
+                    f'    if (sys->m_{tmid}[child].blen[{cidx}] > 0U) {{',
+                    f'        memcpy({tmod["prefix"]}_bvar_ptr(&sys->m_{tmid}[child], {cidx}), '
+                    f'{tmod["prefix"]}_bvar_cptr(&sys->m_{tmid}[target_slot], {cidx}), sys->m_{tmid}[child].blen[{cidx}]);',
+                    '    }',
+                ])
+            else:
+                c.append(f'    sys->m_{tmid}[child].v[{cidx}] = sys->m_{tmid}[target_slot].v[{cidx}];')
+        if step_cfg.get('parent_slot_var'):
+            _, pvi, _ = _var_sym(tmod, step_cfg['parent_slot_var'])
+            c.append(f'    sys->m_{tmid}[child].v[{pvi}] = (int64_t)target_slot;')
+        c.extend([
+            '    return child;',
+            '}',
+            '',
+        ])
+        if tmod['optional']:
+            c.append('#endif')
+            c.append('')
+
     upsert_mids = []
     upsert_seen = set()
 
@@ -942,49 +995,103 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
             c.append('#endif')
             c.append('')
 
-    # Emit drain_bus with deduplicated route bodies and fast passthrough host_out
+    # Emit drain_bus with O(1) flat route table and deduplicated complex route bodies
     lbl_re = re.compile(r'\bskip_(?:attempt|host_out|route)_\d+\b')
     rbody_map = {}
     rbody_list = []
-    mod_msg_routes = []
+    # route_entries: list of (kind, opt_mid_or_none, dst_expr, ev_expr, nargs)
+    # kind: 255 = noop, 0 = direct host_out, 1 = direct singleton, 2 = complex rbody
+    route_entries = [(255, None, '0U', '0U', 0)]
+    route_entry_map = {route_entries[0]: 0}
+    mod_msg_grid = {}
     for mid in mod_order:
         mp = modules[mid]
-        mod_routes = []
+        grid_row = {}
         for rkey, rval in routes.items():
             rmod, rmsg = rkey.split('.', 1)
-            if rmod == mid:
-                rlist = rval if isinstance(rval, list) else [rval]
-                mod_routes.append((rmsg, rlist))
-        if not mod_routes:
-            continue
-        msg_entries = []
-        for rmsg, rlist in mod_routes:
-            mid_idx = mp['messages'].index(rmsg)
-            if (len(rlist) == 1 and rlist[0].get('kind') == 'host_out'
-                    and not rlist[0].get('when_field_eq') and not rlist[0].get('fields')):
-                oid = f'{PFX}_OUT_{_sanitize_ident(rlist[0]["out_id"], upper=True)}'
-                msg_entries.append((mid_idx, 'host_out', oid))
+            if rmod != mid:
                 continue
-            mark = len(c)
-            for r in rlist:
-                emit_single_route(r, mp, rmsg, '                ')
-            raw_body = c[mark:]
-            del c[mark:]
-            lbl_idx = {}
+            rlist = rval if isinstance(rval, list) else [rval]
+            mid_idx = mp['messages'].index(rmsg)
+            r0 = rlist[0]
+            rk0 = r0.get('kind')
+            if (len(rlist) == 1 and rk0 == 'host_out'
+                    and not r0.get('when_field_eq') and not r0.get('fields')):
+                oid = f'{PFX}_OUT_{_sanitize_ident(r0["out_id"], upper=True)}'
+                ent = (0, None, f'(uint16_t){oid}', '0U', 0)
+            elif (len(rlist) == 1 and rk0 == 'singleton'
+                    and not r0.get('when_field_eq')
+                    and (not r0.get('args') or _is_fields_prefix(r0['args'], mp, rmsg))):
+                tmid = r0['target']
+                tmod = modules[tmid]
+                tmod_enum = f'{PFX}_MOD_{_sanitize_ident(tmid, upper=True)}'
+                ev_sym = _ev_enum_sym(tmod, r0['event'])
+                nargs = len(r0.get('args') or [])
+                opt_guard = tmid if tmod['optional'] else None
+                ent = (1, opt_guard, f'(uint16_t){tmod_enum}', f'(uint16_t){ev_sym}', nargs)
+            else:
+                mark = len(c)
+                for r in rlist:
+                    emit_single_route(r, mp, rmsg, '            ')
+                raw_body = c[mark:]
+                del c[mark:]
+                lbl_idx = {}
 
-            def _norm_lbl(match):
-                sym = match.group(0)
-                if sym not in lbl_idx:
-                    lbl_idx[sym] = f'__LBL_{len(lbl_idx)}__'
-                return lbl_idx[sym]
+                def _norm_lbl(match):
+                    sym = match.group(0)
+                    if sym not in lbl_idx:
+                        lbl_idx[sym] = f'__LBL_{len(lbl_idx)}__'
+                    return lbl_idx[sym]
 
-            norm_body = [lbl_re.sub(_norm_lbl, ln) for ln in raw_body]
-            norm_key = '\n'.join(norm_body)
-            if norm_key not in rbody_map:
-                rbody_map[norm_key] = len(rbody_list)
-                rbody_list.append(norm_body)
-            msg_entries.append((mid_idx, 'rbody', rbody_map[norm_key]))
-        mod_msg_routes.append((mid, msg_entries))
+                norm_body = [lbl_re.sub(_norm_lbl, ln) for ln in raw_body]
+                norm_key = '\n'.join(norm_body)
+                if norm_key not in rbody_map:
+                    rbody_map[norm_key] = len(rbody_list)
+                    rbody_list.append(norm_body)
+                ent = (2, None, f'{rbody_map[norm_key]}U', '0U', 0)
+            if ent not in route_entry_map:
+                route_entry_map[ent] = len(route_entries)
+                route_entries.append(ent)
+            grid_row[mid_idx] = route_entry_map[ent]
+        mod_msg_grid[mid] = grid_row
+
+    max_msgs = max((len(modules[m]['messages']) for m in mod_order), default=0)
+    idx_type = 'uint8_t' if len(route_entries) <= 255 else 'uint16_t'
+    if max_msgs > 0:
+        c.extend([
+            'typedef struct {',
+            '    uint8_t kind;',
+            '    uint16_t dst;',
+            '    uint16_t ev;',
+            '    uint8_t nargs;',
+            f'}} {pfx}_route_entry_t;',
+            '',
+            f'static const {pfx}_route_entry_t {pfx}_route_tbl[{len(route_entries)}] = {{',
+        ])
+        for rk_e, opt_mid, dst_e, ev_e, na_e in route_entries:
+            if opt_mid:
+                c.append(f'#if {_en_mac(opt_mid)}')
+            c.append(f'    {{ {rk_e}U, {dst_e}, {ev_e}, {na_e}U }},')
+            if opt_mid:
+                c.append('#else')
+                c.append('    { 255U, 0U, 0U, 0U },')
+                c.append('#endif')
+        c.append('};')
+        c.append('')
+        c.append(f'static const {idx_type} {pfx}_mod_msg_route[{PFX}_NUM_MODULES][{max_msgs}] = {{')
+        for mid in mod_order:
+            grow = mod_msg_grid[mid]
+            vals = [f'{grow.get(j, 0)}U' for j in range(max_msgs)]
+            if modules[mid]['optional']:
+                c.append(f'#if {_en_mac(mid)}')
+                c.append('    { ' + ', '.join(vals) + ' },')
+                c.append('#else')
+                c.append('    { 0U },')
+                c.append('#endif')
+            else:
+                c.append('    { ' + ', '.join(vals) + ' },')
+        c.append('};')
+        c.append('')
 
     c.extend([
         f'static void {pfx}_drain_bus({pfx}_system_t *sys, int64_t now_ms) {{',
@@ -995,50 +1102,33 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         f'        const {pfx}_bus_item_t *it = &item;',
         f'        sys->bus_head = (uint16_t)((sys->bus_head + 1U) % (uint16_t){PFX}_BUS_QUEUE_CAP);',
         '        sys->bus_count--;',
-        '        int rbody = -1;',
-        '        int host_out = -1;',
-        '        (void)rbody;',
-        '        (void)host_out;',
-        '        switch (it->src_mod) {',
     ])
-    for mid, msg_entries in mod_msg_routes:
-        mod_enum = f'{PFX}_MOD_{_sanitize_ident(mid, upper=True)}'
-        if modules[mid]['optional']:
-            c.append(f'#if {_en_mac(mid)}')
-        c.append(f'            case {mod_enum}: {{')
-        c.append('                switch (it->msg_id) {')
-        for mid_idx, rkind, rval in msg_entries:
-            if rkind == 'host_out':
-                c.append(f'                    case {mid_idx}: host_out = {rval}; break;')
-            else:
-                c.append(f'                    case {mid_idx}: rbody = {rval}; break;')
-        c.append('                    default: break;')
-        c.append('                }')
-        c.append('                break;')
-        c.append('            }')
-        if modules[mid]['optional']:
-            c.append('#endif')
-    c.extend([
-        '            default: break;',
-        '        }',
-        '        if (host_out >= 0) {',
-        '            if (sys->on_output) sys->on_output(sys->output_ctx, host_out, it->src_slot, it->fields, it->nfields);',
-        '        } else {',
-    ])
-    if rbody_list:
-        c.append('            switch (rbody) {')
-        for rb_id, norm_body in enumerate(rbody_list):
-            c.append(f'                case {rb_id}: {{')
-            for ln in norm_body:
-                c.append('    ' + re.sub(r'__LBL_(\d+)__', lambda m: f'rb{rb_id}_L{m.group(1)}', ln))
-            c.append('                    break;')
-            c.append('                }')
+    if max_msgs > 0:
         c.extend([
-            '                default: break;',
-            '            }',
+            f'        {idx_type} ridx = (it->src_mod < {PFX}_NUM_MODULES && it->msg_id >= 0 && it->msg_id < {max_msgs})',
+            f'            ? {pfx}_mod_msg_route[it->src_mod][it->msg_id] : 0U;',
+            f'        const {pfx}_route_entry_t re = {pfx}_route_tbl[ridx];',
+            '        if (re.kind == 0U) {',
+            '            if (sys->on_output) sys->on_output(sys->output_ctx, (int)re.dst, it->src_slot, it->fields, it->nfields);',
+            '        } else if (re.kind == 1U) {',
+            f'            (void){pfx}_step_mod(sys, (int)re.dst, 0, now_ms, (int)re.ev, re.nargs ? it->fields : NULL, (int)re.nargs);',
+            '        }',
         ])
+        if rbody_list:
+            c.append('        else if (re.kind == 2U) {')
+            c.append('            switch (re.dst) {')
+            for rb_id, norm_body in enumerate(rbody_list):
+                c.append(f'                case {rb_id}: {{')
+                for ln in norm_body:
+                    c.append('        ' + re.sub(r'__LBL_(\d+)__', lambda m: f'rb{rb_id}_L{m.group(1)}', ln))
+                c.append('                    break;')
+                c.append('                }')
+            c.extend([
+                '                default: break;',
+                '            }',
+                '        }',
+            ])
     c.extend([
-        '        }',
         '        if (it->pool_len > 0U) {',
         '            sys->bus_pool_used -= it->pool_len;',
         '            int found_next = 0;',

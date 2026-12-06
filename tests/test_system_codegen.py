@@ -908,6 +908,10 @@ int main(void) {
             out = root / 'gen'
             system_codegen.generate_system(root / 'recipe.json', out)
             probe = root / 'probe.c'
+            dual_c = (out / 'dual_bk.c').read_text(encoding='utf-8')
+            self.assertIn('dual_bk_fork_0(', dual_c)
+            self.assertNotIn('dual_bk_fork_1(', dual_c)
+            self.assertIn('dual_bk_route_tbl', dual_c)
             probe.write_text('''#include <assert.h>
 #include "dual_bk.h"
 static int acc = 0, rst = 0;
@@ -1007,7 +1011,7 @@ int main(void) {
             out = root / 'gen'
             system_codegen.generate_system(root / 'recipe.json', out)
             sys_c = (out / 'zc_sys.c').read_text(encoding='utf-8')
-            self.assertIn('FSA_DST_EV_TAKE, it->fields, 2)', sys_c)
+            self.assertIn('{ 1U, (uint16_t)ZC_SYS_MOD_DST, (uint16_t)FSA_DST_EV_TAKE, 2U }', sys_c)
             self.assertNotIn('rargs[2]', sys_c)
 
 

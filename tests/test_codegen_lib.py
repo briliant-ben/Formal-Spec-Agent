@@ -915,6 +915,277 @@ int main(void) {
             ])
             subprocess.run([str(exe)], check=True, timeout=15)
 
+    def test_sub_if_ge_and_pow2_mod_equivalence(self):
+        def sub_if_ge(a, c):
+            return {'op': 'ite', 'args': [{'op': 'ge', 'args': [a, c]}, {'op': 'sub', 'args': [a, c]}, a]}
+
+        byte0 = {'op': 'bytes_at_or_zero', 'args': [{'event': 'pkt'}, 0]}
+        mod8_chain = sub_if_ge(sub_if_ge(sub_if_ge(sub_if_ge(sub_if_ge(byte0, 128), 64), 32), 16), 8)
+        raw_sub = sub_if_ge({'event': 'x'}, 100)
+        model = {
+            'ir_version': '0.6',
+            'semantics': 'flat-efsm-atomic-ordered-v1',
+            'protocol': 'sub-if-ge-test',
+            'scope': {'terminal_states': [], 'excluded': ['none']},
+            'states': ['S0'],
+            'initial_state': 'S0',
+            'requirements': {'REQ_S': {'source': 's.md#s', 'interpretation': 'sub_if_ge'}},
+            'variables': {'r0': {'type': 'int', 'initial': 0}, 'r1': {'type': 'int', 'initial': 0}},
+            'events': {'ev': {'origin': 'application', 'fields': {'pkt': 'bytes', 'x': 'int'}}},
+            'messages': {'out': {'fields': {'a': 'int', 'b': 'int'}}},
+            'timers': {},
+            'transitions': [{
+                'id': 'R0', 'from': 'S0', 'to': 'S0', 'event': 'ev', 'guard': True,
+                'actions': [
+                    {'set': {'var': 'r0', 'value': mod8_chain}},
+                    {'set': {'var': 'r1', 'value': raw_sub}},
+                    {'emit': {'message': 'out', 'fields': {'a': {'var': 'r0'}, 'b': {'var': 'r1'}}}},
+                ],
+                'requirements': ['REQ_S'],
+            }],
+            'invariants': [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mp = root / 'm.json'
+            mp.write_text(json.dumps(model), encoding='utf-8')
+            out_dir = root / 'gen'
+            codegen_lib.generate_lib(mp, out_dir, prefix='sig0', byte_cap=32, arena_cap=512, fast_dispatch=True)
+            c_src = (out_dir / 'sig0.c').read_text(encoding='utf-8')
+            self.assertIn('& INT64_C(7)', c_src)
+            self.assertIn('fsa_sub_if_ge(', c_src)
+            drv = root / 'drv.c'
+            drv.write_text('''
+#include <assert.h>
+#include <limits.h>
+#include <stdint.h>
+#include "sig0.h"
+static int64_t g_a = -1, g_b = -1;
+static void on_out(void *ctx, int mid, const fsa_val_t *f, int nf) {
+    (void)ctx; (void)mid; (void)nf;
+    g_a = f[0].i64; g_b = f[1].i64;
+}
+int main(void) {
+    sig0_machine_t m;
+    assert(sig0_init(&m) == FSA_OK);
+    const uint8_t b0[1] = {0xF5};
+    const uint8_t b1[1] = {0x00};
+    fsa_val_t args0[2] = { fsa_val_bytes(b0, 1), fsa_val_int(-5) };
+    assert(sig0_step(&m, 1, SIG0_EV_EV, args0, 2, on_out, NULL, NULL) == FSA_OK);
+    assert(g_a == (0xF5 & 7) && g_b == -5);
+    fsa_val_t args1[2] = { fsa_val_bytes(b1, 1), fsa_val_int(100) };
+    assert(sig0_step(&m, 2, SIG0_EV_EV, args1, 2, on_out, NULL, NULL) == FSA_OK);
+    assert(g_a == 0 && g_b == 0);
+    fsa_val_t args2[2] = { fsa_val_bytes(b0, 1), fsa_val_int(INT64_MIN) };
+    assert(sig0_step(&m, 3, SIG0_EV_EV, args2, 2, on_out, NULL, NULL) == FSA_OK);
+    assert(g_b == INT64_MIN);
+    return 0;
+}
+''', encoding='utf-8')
+            exe = root / 'drv'
+            _compile([CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-Os', '-I', str(out_dir), str(drv), str(out_dir / 'sig0.c'), '-o', str(exe)])
+            subprocess.run([str(exe)], check=True, timeout=15)
+
+    def test_concat_len_zero_alloc_and_bytes_len_bounds(self):
+        cat_bounded = {
+            'op': 'bytes_concat',
+            'args': [
+                {'op': 'bytes_pack16be_mod', 'args': [{'event': 'hdr'}]},
+                {'var': 'bv'},
+            ],
+        }
+        cat_unbounded = {
+            'op': 'bytes_concat',
+            'args': [
+                {'op': 'bytes_pack32be_mod', 'args': [{'event': 'hdr'}]},
+                {'event': 'pay'},
+            ],
+        }
+        model = {
+            'ir_version': '0.6',
+            'semantics': 'flat-efsm-atomic-ordered-v1',
+            'protocol': 'concat-len-test',
+            'scope': {'terminal_states': [], 'excluded': ['none']},
+            'states': ['S0'],
+            'initial_state': 'S0',
+            'requirements': {'REQ_CL': {'source': 's.md#cl', 'interpretation': 'concat len'}},
+            'variables': {
+                'bv': {'type': 'bytes', 'initial': [1, 2, 3]},
+                'n': {'type': 'int', 'initial': 0},
+            },
+            'events': {
+                'bounded': {'origin': 'application', 'fields': {'hdr': 'int', 'pay': 'bytes'}},
+                'unbounded': {'origin': 'application', 'fields': {'hdr': 'int', 'pay': 'bytes'}},
+            },
+            'messages': {'res': {'fields': {'v': 'int'}}},
+            'timers': {},
+            'transitions': [
+                {
+                    'id': 'BOUNDED', 'from': 'S0', 'to': 'S0', 'event': 'bounded', 'guard': True,
+                    'actions': [
+                        {'set': {'var': 'n', 'value': {'op': 'add', 'args': [{'op': 'bytes_len', 'args': [cat_bounded]}, {'op': 'bytes_len', 'args': [{'event': 'pay'}]}]}}},
+                        {'emit': {'message': 'res', 'fields': {'v': {'var': 'n'}}}},
+                    ],
+                    'requirements': ['REQ_CL'],
+                },
+                {
+                    'id': 'UNBOUNDED', 'from': 'S0', 'to': 'S0', 'event': 'unbounded', 'guard': True,
+                    'actions': [
+                        {'set': {'var': 'n', 'value': {'op': 'bytes_len', 'args': [cat_unbounded]}}},
+                        {'emit': {'message': 'res', 'fields': {'v': {'var': 'n'}}}},
+                    ],
+                    'requirements': ['REQ_CL'],
+                },
+            ],
+            'invariants': [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mp = root / 'm.json'
+            mp.write_text(json.dumps(model), encoding='utf-8')
+            out_dir = root / 'gen'
+            codegen_lib.generate_lib(mp, out_dir, prefix='cl0', byte_cap=32, arena_cap=512, byte_var_caps={'bv': 8}, fast_dispatch=True)
+            c_src = (out_dir / 'cl0.c').read_text(encoding='utf-8')
+            # Bounded concat_len uses blen + 2 without allocating via cat/p16, and add uses '+' instead of fsa_rt_add
+            self.assertIn('m->blen[0]', c_src)
+            self.assertNotIn('fsa_rt_add(', c_src)
+            # Unbounded concat_len cannot prove <= byte_cap=32 statically so retains fsa_rt_cat to catch overflow
+            self.assertIn('fsa_rt_cat(', c_src)
+            drv = root / 'drv.c'
+            drv.write_text('''
+#include <assert.h>
+#include <string.h>
+#include "cl0.h"
+static int64_t g_v = -1;
+static void on_out(void *ctx, int mid, const fsa_val_t *f, int nf) { (void)ctx; (void)mid; (void)nf; g_v = f[0].i64; }
+int main(void) {
+    cl0_machine_t m;
+    assert(cl0_init(&m) == FSA_OK);
+    const uint8_t p5[5] = {1,2,3,4,5};
+    fsa_val_t a0[2] = { fsa_val_int(9), fsa_val_bytes(p5, 5) };
+    assert(cl0_step(&m, 1, CL0_EV_BOUNDED, a0, 2, on_out, NULL, NULL) == FSA_OK);
+    assert(g_v == (2 + 3) + 5);
+    uint8_t p30[30]; memset(p30, 7, sizeof(p30));
+    fsa_val_t a1[2] = { fsa_val_int(9), fsa_val_bytes(p30, 30) };
+    assert(cl0_step(&m, 2, CL0_EV_UNBOUNDED, a1, 2, on_out, NULL, NULL) == -FSA_ERR_BYTE_CAP);
+    return 0;
+}
+''', encoding='utf-8')
+            exe = root / 'drv'
+            _compile([CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-Os', '-I', str(out_dir), str(drv), str(out_dir / 'cl0.c'), '-o', str(exe)])
+            subprocess.run([str(exe)], check=True, timeout=15)
+
+    def test_expr_template_anti_unification_and_local_cse(self):
+        def big_csum_expr(bv_name, tag_byte):
+            return {
+                'op': 'bytes_internet_checksum16',
+                'args': [{
+                    'op': 'bytes_concat',
+                    'args': [
+                        {'var': bv_name},
+                        {'op': 'bytes_concat', 'args': [
+                            {'bytes': [0, 58]},
+                            {'op': 'bytes_concat', 'args': [
+                                {'op': 'bytes_pack16be_mod', 'args': [{'op': 'add', 'args': [{'var': 'len_a'}, {'var': 'len_b'}]}]},
+                                {'op': 'bytes_concat', 'args': [
+                                    {'op': 'bytes_pack8_mod', 'args': [tag_byte]},
+                                    {'op': 'bytes_concat', 'args': [
+                                        {'op': 'bytes_slice', 'args': [{'event': 'pkt'}, 0, 16]},
+                                        {'op': 'bytes_concat', 'args': [
+                                            {'op': 'bytes_slice', 'args': [{'event': 'pkt'}, 16, 16]},
+                                            {'op': 'bytes_concat', 'args': [
+                                                {'op': 'bytes_pack32be_mod', 'args': [{'var': 'len_a'}]},
+                                                {'op': 'bytes_pack32be_mod', 'args': [{'var': 'len_b'}]},
+                                            ]},
+                                        ]},
+                                    ]},
+                                ]},
+                            ]},
+                        ]},
+                    ],
+                }],
+            }
+
+        e0 = big_csum_expr('bv0', 135)
+        e1 = big_csum_expr('bv1', 136)
+        # Repeat a strict subexpression twice inside an expr helper
+        dup_sub = {'op': 'bytes_at_or_zero', 'args': [{'op': 'bytes_slice', 'args': [{'event': 'pkt'}, 4, 8]}, 2]}
+        dup_expr = {'op': 'add', 'args': [dup_sub, {'op': 'add', 'args': [dup_sub, 1]}]}
+        model = {
+            'ir_version': '0.6',
+            'semantics': 'flat-efsm-atomic-ordered-v1',
+            'protocol': 'expr-tmpl-cse',
+            'scope': {'terminal_states': [], 'excluded': ['none']},
+            'states': ['S0'],
+            'initial_state': 'S0',
+            'requirements': {'REQ_ET': {'source': 's.md#et', 'interpretation': 'expr tmpl'}},
+            'variables': {
+                'bv0': {'type': 'bytes', 'initial': [1]*16},
+                'bv1': {'type': 'bytes', 'initial': [2]*16},
+                'len_a': {'type': 'int', 'initial': 8},
+                'len_b': {'type': 'int', 'initial': 4},
+                'out_c': {'type': 'int', 'initial': 0},
+            },
+            'events': {
+                'e0': {'origin': 'application', 'fields': {'pkt': 'bytes', 'sel': 'int'}},
+                'e1': {'origin': 'application', 'fields': {'pkt': 'bytes', 'sel': 'int'}},
+            },
+            'messages': {'m0': {'fields': {'c': 'int', 'd': 'int'}}},
+            'timers': {},
+            'transitions': [
+                {
+                    'id': 'T0', 'from': 'S0', 'to': 'S0', 'event': 'e0',
+                    'guard': {'op': 'eq', 'args': [{'event': 'sel'}, 0]},
+                    'actions': [
+                        {'set': {'var': 'out_c', 'value': e0}},
+                        {'emit': {'message': 'm0', 'fields': {'c': e0, 'd': dup_expr}}},
+                    ],
+                    'requirements': ['REQ_ET'],
+                },
+                {
+                    'id': 'T1', 'from': 'S0', 'to': 'S0', 'event': 'e0',
+                    'guard': {'op': 'eq', 'args': [{'event': 'sel'}, 1]},
+                    'actions': [
+                        {'set': {'var': 'out_c', 'value': e1}},
+                        {'emit': {'message': 'm0', 'fields': {'c': e1, 'd': dup_expr}}},
+                    ],
+                    'requirements': ['REQ_ET'],
+                },
+            ],
+            'invariants': [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mp = root / 'm.json'
+            mp.write_text(json.dumps(model), encoding='utf-8')
+            out_dir = root / 'gen'
+            codegen_lib.generate_lib(mp, out_dir, prefix='etc0', byte_cap=128, arena_cap=1024, fast_dispatch=True)
+            c_src = (out_dir / 'etc0.c').read_text(encoding='utf-8')
+            self.assertIn('etc0_tmpl_0(', c_src)
+            self.assertIn('FSA_SIZE_NOINLINE', c_src)
+            drv = root / 'drv.c'
+            drv.write_text('''
+#include <assert.h>
+#include "etc0.h"
+static int64_t g_c[2] = {-1, -1};
+static void on_out(void *ctx, int mid, const fsa_val_t *f, int nf) { (void)ctx; (void)mid; (void)nf; g_c[0] = f[0].i64; g_c[1] = f[1].i64; }
+int main(void) {
+    etc0_machine_t m;
+    assert(etc0_init(&m) == FSA_OK);
+    uint8_t pkt[32]; for (int i = 0; i < 32; i++) pkt[i] = (uint8_t)(i + 1);
+    fsa_val_t a0[2] = { fsa_val_bytes(pkt, 32), fsa_val_int(0) };
+    assert(etc0_step(&m, 1, ETC0_EV_E0, a0, 2, on_out, NULL, NULL) == FSA_OK);
+    assert(m.v[2] == g_c[0] && g_c[1] == (7 * 2 + 1));
+    fsa_val_t a1[2] = { fsa_val_bytes(pkt, 32), fsa_val_int(1) };
+    assert(etc0_step(&m, 2, ETC0_EV_E0, a1, 2, on_out, NULL, NULL) == FSA_OK);
+    assert(m.v[2] == g_c[0] && g_c[0] != 0);
+    return 0;
+}
+''', encoding='utf-8')
+            exe = root / 'drv'
+            _compile([CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-Os', '-I', str(out_dir), str(drv), str(out_dir / 'etc0.c'), '-o', str(exe)])
+            subprocess.run([str(exe)], check=True, timeout=15)
+
 
 if __name__ == '__main__':
     unittest.main()

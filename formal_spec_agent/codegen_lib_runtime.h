@@ -115,6 +115,10 @@ static inline int64_t fsa_min(int64_t a, int64_t b) {
     return a < b ? a : b;
 }
 
+static inline int64_t fsa_sub_if_ge(int64_t x, int64_t c) {
+    return x >= c ? x - c : x;
+}
+
 static inline int64_t fsa_seq_dist(int64_t a, int64_t b) {
     uint64_t ua = (uint64_t)a & UINT64_C(0xFFFFFFFF);
     uint64_t ub = (uint64_t)b & UINT64_C(0xFFFFFFFF);
@@ -176,11 +180,18 @@ FSA_RT_DECL int fsa_norm_event_args(
     const fsa_val_t *args, int nargs, uint16_t byte_cap, fsa_val_t *ev_norm);
 #ifndef FSA_RT_INLINE_OVF
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(FSA_RUNTIME_COMPACT_OVF) && \
-    !defined(__OPTIMIZE_SIZE__) && \
     (defined(__LP64__) || defined(_WIN64) || (defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ >= 8))
 #define FSA_RT_INLINE_OVF 1
 #else
 #define FSA_RT_INLINE_OVF 0
+#endif
+#endif
+
+#ifndef FSA_SIZE_NOINLINE
+#if defined(__OPTIMIZE_SIZE__) && (defined(__GNUC__) || defined(__clang__))
+#define FSA_SIZE_NOINLINE __attribute__((noinline))
+#else
+#define FSA_SIZE_NOINLINE
 #endif
 #endif
 
