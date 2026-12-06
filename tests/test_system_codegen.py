@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
+from formal_spec_agent import codegen_lib
 from formal_spec_agent import ir_builder as B
 from formal_spec_agent import system_codegen
 from protocol_lab.ir import internet_checksum16
@@ -1013,6 +1014,271 @@ int main(void) {
             sys_c = (out / 'zc_sys.c').read_text(encoding='utf-8')
             self.assertIn('{ 1U, (uint16_t)ZC_SYS_MOD_DST, (uint16_t)FSA_DST_EV_TAKE, 2U }', sys_c)
             self.assertNotIn('rargs[2]', sys_c)
+
+    def test_checksum16v_alignments_and_bvar_append(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt_h = Path(__file__).resolve().parents[1] / 'formal_spec_agent/codegen_lib_runtime.h'
+            data = bytes(((i * 37 + 13) & 0xFF) for i in range(96))
+            expected_all = internet_checksum16(data)
+            driver = root / 'drv.c'
+            driver.write_text(f'''
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#define FSA_RUNTIME_IMPLEMENTATION 1
+#include "{rt_h}"
+
+int main(void) {{
+    uint8_t backing[128];
+    const uint8_t pat[96] = {{ {", ".join(str(b) for b in data)} }};
+    for (int align = 0; align < 4; align++) {{
+        memcpy(backing + align, pat, sizeof(pat));
+        const uint8_t *p = backing + align;
+        int err = FSA_OK;
+        assert(fsa_checksum16(fsa_slice_make(p, 96U), 256U, &err) == {expected_all});
+        assert(err == FSA_OK);
+        for (int a = 0; a <= 31; a++) {{
+            for (int b = 0; b <= 31; b++) {{
+                int c = 96 - a - b;
+                fsa_slice_t parts[3] = {{
+                    fsa_slice_make(p, (uint16_t)a),
+                    fsa_slice_make(p + a, (uint16_t)b),
+                    fsa_slice_make(p + a + b, (uint16_t)c),
+                }};
+                err = FSA_OK;
+                int64_t cs = fsa_checksum16v(parts, 3U, 256U, &err);
+                assert(err == FSA_OK && cs == {expected_all});
+            }}
+        }}
+    }}
+    /* Multi-slice sub-ranges vs full */
+    for (int n = 0; n <= 35; n++) {{
+        memcpy(backing + (n & 3), pat, (size_t)n);
+        const uint8_t *p = backing + (n & 3);
+        int err = FSA_OK;
+        int64_t full = fsa_checksum16(fsa_slice_make(p, (uint16_t)n), 256U, &err);
+        int s1 = n / 3;
+        int s2 = n - s1;
+        fsa_slice_t ps[2] = {{ fsa_slice_make(p, (uint16_t)s1), fsa_slice_make(p + s1, (uint16_t)s2) }};
+        int64_t split = fsa_checksum16v(ps, 2U, 256U, &err);
+        assert(err == FSA_OK && full == split);
+    }}
+    /* fsa_rt_bvar_append semantics */
+    uint8_t buf[16];
+    uint16_t blen = 3U;
+    uint8_t arena_buf[64];
+    fsa_arena_t arena = {{ arena_buf, 0U, sizeof(arena_buf) }};
+    int err = FSA_OK;
+    fsa_rt_ctx_t rt = {{ &arena, &err, 12U, NULL }};
+    memcpy(buf, "abc", 3U);
+    fsa_rt_bvar_append(&rt, buf, &blen, 10U, fsa_slice_make((const uint8_t *)"defgh", 5U), 12U);
+    assert(err == FSA_OK && blen == 8U && memcmp(buf, "abcdefgh", 8U) == 0);
+    fsa_rt_bvar_append(&rt, buf, &blen, 10U, fsa_slice_make((const uint8_t *)"ijkl", 4U), 9U);
+    assert(err == FSA_OK && blen == 9U && memcmp(buf, "abcdefghi", 9U) == 0);
+    fsa_rt_bvar_append(&rt, buf, &blen, 10U, fsa_slice_make((const uint8_t *)"zzzz", 4U), 12U);
+    assert(err == FSA_ERR_BYTE_CAP && blen == 9U);
+    return 0;
+}}
+''', encoding='utf-8')
+            exe = root / 'drv'
+            _compile([CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-Os', str(driver), '-o', str(exe)])
+            subprocess.run([str(exe)], check=True)
+
+    def test_actor_hooks_disable_and_direct_output_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mod_m = {
+                'ir_version': '0.6', 'semantics': 'flat-efsm-atomic-ordered-v1', 'protocol': 'dh-mod',
+                'scope': {'terminal_states': [], 'excluded': ['test']},
+                'states': ['IDLE'], 'initial_state': 'IDLE',
+                'requirements': {'REQ_D0': {'source': 's#d0', 'interpretation': 'dh'}},
+                'variables': {},
+                'events': {'go': {'origin': 'application', 'fields': {'v': 'bytes'}}},
+                'messages': {'out': {'fields': {'v': 'bytes'}}},
+                'timers': {},
+                'transitions': [{
+                    'id': 'GO', 'from': 'IDLE', 'to': 'IDLE', 'event': 'go', 'guard': True,
+                    'actions': [{'emit': {'message': 'out', 'fields': {'v': {'event': 'v'}}}}],
+                    'requirements': ['REQ_D0'],
+                }],
+                'invariants': [],
+            }
+            act_m = {
+                'ir_version': '0.6', 'semantics': 'flat-efsm-atomic-ordered-v1', 'protocol': 'dh-act',
+                'scope': {'terminal_states': [], 'excluded': ['test']},
+                'states': ['STOPPED', 'IDLE', 'BUSY'], 'initial_state': 'STOPPED',
+                'requirements': {'REQ_A0': {'source': 's#a0', 'interpretation': 'act'}},
+                'variables': {'ops': {'type': 'int', 'initial': 0}},
+                'events': {
+                    'start': {'origin': 'application', 'fields': {}},
+                    'post_rx': {'origin': 'application', 'fields': {}},
+                    'dispatch': {'origin': 'application', 'fields': {}},
+                    'complete': {'origin': 'application', 'fields': {}},
+                    'stop': {'origin': 'application', 'fields': {}},
+                },
+                'messages': {}, 'timers': {},
+                'transitions': [
+                    B.rule('A.START', 'STOPPED', 'IDLE', 'start', True, [], ['REQ_A0']),
+                    B.rule('A.RX', 'IDLE', 'IDLE', 'post_rx', True, [B.act_set('ops', B.add_(B.var('ops'), 1))], ['REQ_A0']),
+                    B.rule('A.DISP', 'IDLE', 'BUSY', 'dispatch', True, [], ['REQ_A0']),
+                    B.rule('A.DONE', 'BUSY', 'IDLE', 'complete', True, [], ['REQ_A0']),
+                    B.rule('A.STOP', 'IDLE', 'STOPPED', 'stop', True, [], ['REQ_A0']),
+                ],
+                'invariants': [],
+            }
+            (root / 'mod.json').write_text(json.dumps(mod_m), encoding='utf-8')
+            (root / 'act.json').write_text(json.dumps(act_m), encoding='utf-8')
+            recipe = {
+                'schema': 'fsa-system-v1', 'system_name': 'dh_sys',
+                'bus_queue_cap': 4, 'bus_pool_bytes': 256,
+                'host_outputs': ['OUT'],
+                'modules': {
+                    'act': {'model': 'act.json', 'prefix': 'dh_act', 'capacity': 1, 'byte_cap': 64},
+                    'mod': {'model': 'mod.json', 'prefix': 'dh_mod', 'capacity': 1, 'byte_cap': 64},
+                },
+                'architecture_hooks': {
+                    'actor': 'act', 'actor_start_ev': 'start', 'actor_stop_ev': 'stop',
+                    'actor_post_rx_ev': 'post_rx', 'actor_dispatch_ev': 'dispatch', 'actor_complete_ev': 'complete',
+                },
+                'routes': {'mod.out': {'kind': 'host_out', 'out_id': 'OUT'}},
+                'entrypoints': [
+                    {'name': 'go', 'target': 'mod', 'slot_mode': 'singleton', 'event': 'go',
+                     'params': [{'name': 'v', 'type': 'bytes'}], 'is_rx': True},
+                ],
+            }
+            (root / 'recipe.json').write_text(json.dumps(recipe), encoding='utf-8')
+            out = root / 'gen'
+            system_codegen.generate_system(root / 'recipe.json', out)
+            drv = root / 'drv.c'
+            drv.write_text('''
+#include <assert.h>
+#include <string.h>
+#include "dh_sys.h"
+static int outs = 0;
+static void on_out(void *ctx, int out_id, uint16_t src_slot, const fsa_val_t *fields, int nfields) {
+    (void)ctx; (void)src_slot;
+    assert(out_id == DH_SYS_OUT_OUT && nfields == 1 && fields[0].bytes.len == 5 && memcmp(fields[0].bytes.ptr, "hello", 5) == 0);
+    outs++;
+}
+int main(void) {
+    dh_sys_system_t sys;
+    assert(dh_sys_init(&sys, on_out, NULL) == FSA_OK);
+    assert(dh_sys_go(&sys, 10, (const uint8_t *)"hello", 5U) == FSA_OK);
+    assert(outs == 1 && sys.bus_count == 0U && sys.bus_pool_used == 0U);
+    assert(dh_sys_get_act_var_int(&sys, 0, DH_ACT_SVAR_OPS) == 0);
+    return 0;
+}
+''', encoding='utf-8')
+            exe = root / 'drv'
+            _compile([CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-DDH_SYS_ENABLE_ACTOR_HOOKS=0',
+                      '-I', str(out), str(out / 'dh_act.c'), str(out / 'dh_mod.c'),
+                      str(out / 'dh_sys.c'), str(drv), '-o', str(exe)])
+            subprocess.run([str(exe)], check=True)
+
+    def test_seq_add_mul32_and_guard_memoization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt_h = Path(__file__).resolve().parents[1] / 'formal_spec_agent/codegen_lib_runtime.h'
+            rt_drv = root / 'rt_drv.c'
+            rt_drv.write_text(f'''
+#include <assert.h>
+#include <limits.h>
+#include <stdint.h>
+#define FSA_RUNTIME_IMPLEMENTATION 1
+#include "{rt_h}"
+
+int main(void) {{
+    /* fsa_seq_add edge and negative wrap cases */
+    assert(fsa_seq_add(0, 1) == 1);
+    assert(fsa_seq_add(INT64_C(0xFFFFFFFF), 1) == 0);
+    assert(fsa_seq_add(0, -1) == INT64_C(0xFFFFFFFF));
+    assert(fsa_seq_add(10, INT64_C(-4294967297)) == 9);
+    assert(fsa_seq_add(INT64_C(0xFFFFFFFE), INT64_C(0x00000005)) == 3);
+
+    /* fsa_mul 32-bit fast path + 64-bit overflow detection */
+    int err = FSA_OK;
+    assert(fsa_mul(INT32_MAX, INT32_MAX, &err) == INT64_C(2147483647) * INT64_C(2147483647) && err == FSA_OK);
+    assert(fsa_mul(INT32_MIN, INT32_MIN, &err) == INT64_C(-2147483648) * INT64_C(-2147483648) && err == FSA_OK);
+    assert(fsa_mul(INT32_MAX, INT32_MIN, &err) == INT64_C(2147483647) * INT64_C(-2147483648) && err == FSA_OK);
+    assert(fsa_mul(INT64_C(1) << 40, INT64_C(1) << 10, &err) == (INT64_C(1) << 50) && err == FSA_OK);
+    err = FSA_OK;
+    (void)fsa_mul(INT64_MIN, -1, &err);
+    assert(err == FSA_ERR_OVERFLOW);
+    err = FSA_OK;
+    (void)fsa_mul(INT64_MAX, 2, &err);
+    assert(err == FSA_ERR_OVERFLOW);
+    return 0;
+}}
+''', encoding='utf-8')
+            rt_exe = root / 'rt_drv'
+            _compile([CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-Os', str(rt_drv), '-o', str(rt_exe)])
+            subprocess.run([str(rt_exe)], check=True)
+
+            # Multi-rule same-bucket guard sharing non-trivial scalar helper
+            heavy = B.add_(
+                B.csum16(B.ev('pkt')),
+                B.add_(B.mul_(B.var('acc'), 3), B.add_(B.b_len(B.ev('pkt')), 7)),
+            )
+            mod_m = {
+                'ir_version': '0.6', 'semantics': 'flat-efsm-atomic-ordered-v1', 'protocol': 'gm-mod',
+                'scope': {'terminal_states': [], 'excluded': ['test']},
+                'states': ['RUN'], 'initial_state': 'RUN',
+                'requirements': {'REQ_G0': {'source': 's#g0', 'interpretation': 'gm'}},
+                'variables': {'acc': {'type': 'int', 'initial': 1}, 'last': {'type': 'int', 'initial': 0}},
+                'events': {'go': {'origin': 'application', 'fields': {'pkt': 'bytes', 'flag': 'int'}}},
+                'messages': {}, 'timers': {},
+                'transitions': [
+                    B.rule('G.A', 'RUN', 'RUN', 'go',
+                           B.and_(B.eq_(B.ev('flag'), 1), B.gt_(heavy, 10), B.lt_(heavy, 100000)),
+                           [B.act_set('acc', 10), B.act_set('last', heavy)], ['REQ_G0']),
+                    B.rule('G.B', 'RUN', 'RUN', 'go',
+                           B.and_(B.eq_(B.ev('flag'), 0), B.gt_(heavy, 10), B.lt_(heavy, 100000)),
+                           [B.act_set('acc', 20), B.act_set('last', heavy)], ['REQ_G0']),
+                    B.rule('G.C', 'RUN', 'RUN', 'go',
+                           B.and_(B.eq_(B.ev('flag'), 1), B.ge_(heavy, 100000)),
+                           [B.act_set('acc', 0)], ['REQ_G0']),
+                    B.rule('G.D', 'RUN', 'RUN', 'go',
+                           B.and_(B.eq_(B.ev('flag'), 0), B.ge_(heavy, 100000)),
+                           [B.act_set('acc', 0)], ['REQ_G0']),
+                ],
+                'invariants': [],
+            }
+            (root / 'gm.json').write_text(json.dumps(mod_m), encoding='utf-8')
+            out = root / 'gen'
+            codegen_lib.generate_lib(root / 'gm.json', out, prefix='fsa_gm')
+            gm_c = (out / 'fsa_gm.c').read_text(encoding='utf-8')
+            self.assertIn('#define FSA_GM_GUARD_MEMO_COUNT ', gm_c)
+            self.assertNotIn('#define FSA_GM_GUARD_MEMO_COUNT 0\n', gm_c)
+            self.assertIn('rt->memo->valid', gm_c)
+            drv = root / 'gm_drv.c'
+            drv.write_text('''
+#include <assert.h>
+#include "fsa_gm.h"
+int main(void) {
+    fsa_gm_machine_t m;
+    assert(fsa_gm_init(&m) == FSA_OK);
+    const uint8_t pkt[4] = {1, 2, 3, 4};
+    /* csum({1,2,3,4}) == ~(0x0102+0x0304) & 0xffff = 0xfbf9 = 64505; len=4 */
+    int64_t expected_g1 = 64505 + 1 * 3 + (4 + 7);
+    int64_t expected_act1 = 64505 + 10 * 3 + (4 + 7);
+    (void)expected_g1;
+    fsa_val_t args1[2] = { fsa_val_bytes(pkt, 4U), fsa_val_int(1) };
+    assert(fsa_gm_step(&m, 10, FSA_GM_EV_GO, args1, 2, NULL, NULL, NULL) == FSA_OK);
+    /* Action must see post-mutation acc=10, NOT stale guard memo value */
+    assert(m.v[0] == 10 && m.v[1] == expected_act1);
+    fsa_val_t args2[2] = { fsa_val_bytes(pkt, 4U), fsa_val_int(0) };
+    int64_t expected_act2 = 64505 + 20 * 3 + (4 + 7);
+    assert(fsa_gm_step(&m, 20, FSA_GM_EV_GO, args2, 2, NULL, NULL, NULL) == FSA_OK);
+    assert(m.v[0] == 20 && m.v[1] == expected_act2);
+    return 0;
+}
+''', encoding='utf-8')
+            for strict_flag in ([], ['-DFSA_STRICT=1']):
+                exe = root / ('gm_strict' if strict_flag else 'gm_fast')
+                _compile([CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-Os', *strict_flag,
+                          '-I', str(out), str(out / 'fsa_gm.c'), str(drv), '-o', str(exe)])
+                subprocess.run([str(exe)], check=True)
 
 
 if __name__ == '__main__':

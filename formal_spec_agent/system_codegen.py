@@ -247,6 +247,9 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         f'#ifndef {PFX}_BUS_POOL_BYTES',
         f'#define {PFX}_BUS_POOL_BYTES {bus_pool_bytes}U',
         '#endif',
+        f'#ifndef {PFX}_ENABLE_ACTOR_HOOKS',
+        f'#define {PFX}_ENABLE_ACTOR_HOOKS 1',
+        '#endif',
         '',
     ])
     for mid in mod_order:
@@ -500,11 +503,20 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         '    uint16_t src_slot;',
         f'}} {pfx}_emit_ctx_t;',
         '',
+        f'static int {pfx}_try_direct_output({pfx}_system_t *sys, uint8_t src_mod, uint16_t src_slot, int msg_id, const fsa_val_t *fields, int nfields);',
+        '',
         f'static void {pfx}_on_mod_emit(void *raw_ctx, int msg_id, const fsa_val_t *fields, int nfields) {{',
         f'    {pfx}_emit_ctx_t *ec = ({pfx}_emit_ctx_t *)raw_ctx;',
         f'    {pfx}_system_t *sys = ec->sys;',
-        f'    if (!sys || sys->bus_count >= {PFX}_BUS_QUEUE_CAP || nfields < 0 || nfields > {PFX}_BUS_MAX_FIELDS) {{',
+        f'    if (!sys || nfields < 0 || nfields > {PFX}_BUS_MAX_FIELDS) {{',
         '        if (sys) sys->bus_overflow = 1;',
+        '        return;',
+        '    }',
+        f'    if (sys->bus_count == 0U && {pfx}_try_direct_output(sys, ec->src_mod, ec->src_slot, msg_id, fields, nfields)) {{',
+        '        return;',
+        '    }',
+        f'    if (sys->bus_count >= {PFX}_BUS_QUEUE_CAP) {{',
+        '        sys->bus_overflow = 1;',
         '        return;',
         '    }',
         '    uint32_t need = 0U;',
@@ -1092,6 +1104,27 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
                 c.append('    { ' + ', '.join(vals) + ' },')
         c.append('};')
         c.append('')
+        c.extend([
+            f'static int {pfx}_try_direct_output({pfx}_system_t *sys, uint8_t src_mod, uint16_t src_slot, int msg_id, const fsa_val_t *fields, int nfields) {{',
+            f'    {idx_type} ridx = (src_mod < {PFX}_NUM_MODULES && msg_id >= 0 && msg_id < {max_msgs})',
+            f'        ? {pfx}_mod_msg_route[src_mod][msg_id] : 0U;',
+            f'    const {pfx}_route_entry_t re = {pfx}_route_tbl[ridx];',
+            '    if (re.kind == 0U) {',
+            '        if (sys->on_output) sys->on_output(sys->output_ctx, (int)re.dst, src_slot, fields, nfields);',
+            '        return 1;',
+            '    }',
+            '    return 0;',
+            '}',
+            '',
+        ])
+    else:
+        c.extend([
+            f'static int {pfx}_try_direct_output({pfx}_system_t *sys, uint8_t src_mod, uint16_t src_slot, int msg_id, const fsa_val_t *fields, int nfields) {{',
+            '    (void)sys; (void)src_mod; (void)src_slot; (void)msg_id; (void)fields; (void)nfields;',
+            '    return 0;',
+            '}',
+            '',
+        ])
 
     c.extend([
         f'static void {pfx}_drain_bus({pfx}_system_t *sys, int64_t now_ms) {{',
@@ -1247,7 +1280,9 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         f'int {pfx}_tick({pfx}_system_t *sys, int64_t now_ms) {{',
         '    if (!sys) return -FSA_ERR_INVALID_ARG;',
     ])
+    c.append(f'#if {PFX}_ENABLE_ACTOR_HOOKS')
     emit_hook('tick_begin', 'now_ms')
+    c.append('#endif')
     c.extend([
         '    int steps = 0;',
         '    for (;;) {',
@@ -1277,7 +1312,9 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         '        if (!progressed || steps >= 4096) break;',
         '    }',
     ])
+    c.append(f'#if {PFX}_ENABLE_ACTOR_HOOKS')
     emit_hook('end', 'now_ms')
+    c.append('#endif')
     c.extend([
         '    return FSA_OK;',
         '}',
@@ -1292,19 +1329,23 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         '    (void)hook_kind;',
     ])
     if hooks.get('actor'):
+        c.append(f'#if {PFX}_ENABLE_ACTOR_HOOKS')
         c.append('    if (hook_kind == 1) {')
         emit_hook('rx_begin', 'now_ms', '        ')
         c.append('    } else if (hook_kind == 2) {')
         emit_hook('api_begin', 'now_ms', '        ')
         c.append('    }')
+        c.append('#endif')
     c.extend([
         f'    int rc = {pfx}_step_mod(sys, mod_id, slot, now_ms, event, args, nargs);',
         f'    if (rc == FSA_OK) {pfx}_drain_bus(sys, now_ms);',
     ])
     if hooks.get('actor'):
+        c.append(f'#if {PFX}_ENABLE_ACTOR_HOOKS')
         c.append('    if (hook_kind != 0) {')
         emit_hook('end', 'now_ms', '        ')
         c.append('    }')
+        c.append('#endif')
     c.extend([
         '    return rc;',
         '}',
