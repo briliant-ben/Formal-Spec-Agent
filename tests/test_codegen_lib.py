@@ -823,6 +823,98 @@ int main(void) {
             ])
             subprocess.run([str(exe_compact)], check=True, timeout=15)
 
+    def test_csumv_zero_copy_concat_equivalence(self):
+        b = {
+            'ir_version': '0.6',
+            'semantics': 'flat-efsm-atomic-ordered-v1',
+            'protocol': 'csumv-test',
+            'scope': {'terminal_states': [], 'excluded': ['test']},
+            'states': ['READY'],
+            'initial_state': 'READY',
+            'requirements': {'REQ_C0': {'source': 's.md#c0', 'interpretation': 'csumv'}},
+            'variables': {'out_csum': {'type': 'int', 'initial': 0}},
+            'events': {'rx': {'origin': 'application', 'fields': {'a': 'bytes', 'b': 'bytes', 'c': 'bytes'}}},
+            'messages': {'res': {'fields': {'csum': 'int'}}},
+            'timers': {},
+            'transitions': [
+                {
+                    'id': 'CALC', 'from': 'READY', 'to': 'READY', 'event': 'rx', 'guard': True,
+                    'actions': [
+                        {'set': {'var': 'out_csum', 'value': {
+                            'op': 'bytes_internet_checksum16',
+                            'args': [{
+                                'op': 'bytes_concat',
+                                'args': [
+                                    {'event': 'a'},
+                                    {
+                                        'op': 'bytes_concat',
+                                        'args': [{'bytes': [0x12, 0x34, 0x56]}, {'event': 'b'}],
+                                    },
+                                ],
+                            }],
+                        }}},
+                        {'emit': {'message': 'res', 'fields': {'csum': {'var': 'out_csum'}}}},
+                    ],
+                    'requirements': ['REQ_C0'],
+                }
+            ],
+            'invariants': [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mp = root / 'csumv.json'
+            mp.write_text(json.dumps(b), encoding='utf-8')
+            out_dir = root / 'gen'
+            codegen_lib.generate_lib(mp, out_dir, prefix='cv0', byte_cap=32, fast_dispatch=True)
+            c_txt = (out_dir / 'cv0.c').read_text(encoding='utf-8')
+            self.assertIn('fsa_rt_csumv(', c_txt)
+            drv = root / 'drv.c'
+            drv.write_text('''#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include "cv0.h"
+static int64_t got_csum = -1;
+static void on_out(void *ctx, int msg_id, const fsa_val_t *fields, int nfields) {
+    (void)ctx;
+    assert(msg_id == CV0_MSG_RES && nfields == 1);
+    got_csum = fields[0].i64;
+}
+static int64_t ref_csum(const uint8_t *p, size_t n) {
+    uint64_t acc = 0;
+    for (size_t i = 0; i + 1 < n; i += 2) acc += ((uint64_t)p[i] << 8) | p[i + 1];
+    if (n & 1U) acc += ((uint64_t)p[n - 1] << 8);
+    while (acc >> 16) acc = (acc & 0xFFFFU) + (acc >> 16);
+    return (int64_t)(0xFFFFU - acc);
+}
+int main(void) {
+    cv0_machine_t m;
+    assert(cv0_init(&m) == FSA_OK);
+    const uint8_t a_odd[3] = {0xAA, 0xBB, 0xCC};
+    const uint8_t b_odd[5] = {0x01, 0x02, 0x03, 0x04, 0x05};
+    const uint8_t emp[1] = {0};
+    const uint8_t comb1[11] = {0xAA, 0xBB, 0xCC, 0x12, 0x34, 0x56, 0x01, 0x02, 0x03, 0x04, 0x05};
+    fsa_val_t args1[3] = { fsa_val_bytes(a_odd, 3), fsa_val_bytes(b_odd, 5), fsa_val_bytes(emp, 0) };
+    assert(cv0_step(&m, 1, CV0_EV_RX, args1, 3, on_out, NULL, NULL) == FSA_OK);
+    assert(got_csum == ref_csum(comb1, sizeof(comb1)));
+    /* Empty dynamic slices with odd literal middle [0x12, 0x34, 0x56] */
+    const uint8_t comb2[3] = {0x12, 0x34, 0x56};
+    fsa_val_t args2[3] = { fsa_val_bytes(emp, 0), fsa_val_bytes(emp, 0), fsa_val_bytes(emp, 0) };
+    assert(cv0_step(&m, 2, CV0_EV_RX, args2, 3, on_out, NULL, NULL) == FSA_OK);
+    assert(got_csum == ref_csum(comb2, sizeof(comb2)));
+    /* Total concat length > byte_cap (32) triggers FSA_ERR_BYTE_CAP cleanly */
+    uint8_t big[30]; memset(big, 0x5A, sizeof(big));
+    fsa_val_t args3[3] = { fsa_val_bytes(big, 30), fsa_val_bytes(emp, 0), fsa_val_bytes(emp, 0) };
+    assert(cv0_step(&m, 3, CV0_EV_RX, args3, 3, on_out, NULL, NULL) == -FSA_ERR_BYTE_CAP);
+    return 0;
+}
+''', encoding='utf-8')
+            exe = root / 'drv'
+            _compile([
+                CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-Os',
+                '-I', str(out_dir), str(drv), str(out_dir / 'cv0.c'), '-o', str(exe),
+            ])
+            subprocess.run([str(exe)], check=True, timeout=15)
+
 
 if __name__ == '__main__':
     unittest.main()

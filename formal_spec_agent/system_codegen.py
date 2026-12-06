@@ -660,9 +660,15 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         if not args_spec:
             return False
         for idx, a in enumerate(args_spec):
-            if not (isinstance(a, dict) and 'field' in a):
+            if not isinstance(a, dict):
                 return False
-            fidx, _ = _field_idx(src_mod, src_msg, a['field'])
+            if 'field' in a:
+                fname = a['field']
+            elif 'from_field' in a and len(a) == 1:
+                fname = a['from_field']
+            else:
+                return False
+            fidx, _ = _field_idx(src_mod, src_msg, fname)
             if fidx != idx:
                 return False
         return True

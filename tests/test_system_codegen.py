@@ -942,6 +942,74 @@ int main(void) {
                       str(out / 'fsa_src.c'), str(out / 'fsa_tcp.c'), str(out / 'dual_bk.c'), str(probe), '-o', str(exe)])
             subprocess.run([str(exe)], check=True)
 
+    def test_from_field_prefix_forwards_fields_zero_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_m = {
+                'ir_version': '0.6', 'semantics': 'flat-efsm-atomic-ordered-v1', 'protocol': 'zc-src',
+                'scope': {'terminal_states': [], 'excluded': ['test']},
+                'states': ['IDLE'], 'initial_state': 'IDLE',
+                'requirements': {'REQ_Z0': {'source': 's#z0', 'interpretation': 'src'}},
+                'variables': {},
+                'events': {'go': {'origin': 'application', 'fields': {'a': 'int', 'b': 'bytes'}}},
+                'messages': {'fwd': {'fields': {'a': 'int', 'b': 'bytes'}}},
+                'timers': {},
+                'transitions': [{
+                    'id': 'GO', 'from': 'IDLE', 'to': 'IDLE', 'event': 'go', 'guard': True,
+                    'actions': [{'emit': {'message': 'fwd', 'fields': {'a': {'event': 'a'}, 'b': {'event': 'b'}}}}],
+                    'requirements': ['REQ_Z0'],
+                }],
+                'invariants': [],
+            }
+            dst_m = {
+                'ir_version': '0.6', 'semantics': 'flat-efsm-atomic-ordered-v1', 'protocol': 'zc-dst',
+                'scope': {'terminal_states': [], 'excluded': ['test']},
+                'states': ['IDLE'], 'initial_state': 'IDLE',
+                'requirements': {'REQ_Z1': {'source': 's#z1', 'interpretation': 'dst'}},
+                'variables': {},
+                'events': {'take': {'origin': 'application', 'fields': {'a': 'int', 'b': 'bytes'}}},
+                'messages': {'done': {'fields': {'a': 'int'}}},
+                'timers': {},
+                'transitions': [{
+                    'id': 'TAKE', 'from': 'IDLE', 'to': 'IDLE', 'event': 'take', 'guard': True,
+                    'actions': [{'emit': {'message': 'done', 'fields': {'a': {'event': 'a'}}}}],
+                    'requirements': ['REQ_Z1'],
+                }],
+                'invariants': [],
+            }
+            (root / 'src.json').write_text(json.dumps(src_m), encoding='utf-8')
+            (root / 'dst.json').write_text(json.dumps(dst_m), encoding='utf-8')
+            recipe = {
+                'schema': 'fsa-system-v1',
+                'system_name': 'zc_sys',
+                'bus_queue_cap': 8,
+                'bus_pool_bytes': 1024,
+                'host_outputs': ['DONE'],
+                'modules': {
+                    'src': {'model': 'src.json', 'prefix': 'fsa_src', 'capacity': 1, 'byte_cap': 64},
+                    'dst': {'model': 'dst.json', 'prefix': 'fsa_dst', 'capacity': 1, 'byte_cap': 64},
+                },
+                'routes': {
+                    'src.fwd': {
+                        'kind': 'singleton',
+                        'target': 'dst',
+                        'event': 'take',
+                        'args': [{'from_field': 'a'}, {'from_field': 'b'}],
+                    },
+                    'dst.done': {'kind': 'host_out', 'out_id': 'DONE'},
+                },
+                'entrypoints': [
+                    {'name': 'go', 'target': 'src', 'slot_mode': 'singleton', 'event': 'go',
+                     'params': [{'name': 'a', 'type': 'int'}, {'name': 'b', 'type': 'bytes'}], 'is_rx': True},
+                ],
+            }
+            (root / 'recipe.json').write_text(json.dumps(recipe), encoding='utf-8')
+            out = root / 'gen'
+            system_codegen.generate_system(root / 'recipe.json', out)
+            sys_c = (out / 'zc_sys.c').read_text(encoding='utf-8')
+            self.assertIn('FSA_DST_EV_TAKE, it->fields, 2)', sys_c)
+            self.assertNotIn('rargs[2]', sys_c)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -489,7 +489,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 return (buf0, off0)
             return None
 
-        def render_concat_leaves(leaves, event):
+        def concat_leaf_strs(leaves, event):
             # Merge adjacent static byte slices at emit time without mutating AST structure.
             items = []
             for lf in leaves:
@@ -504,7 +504,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 else:
                     items.append(render_expr(lf, event))
             if not items:
-                return 'fsa_slice_make(NULL, 0U)'
+                return []
             strs = []
             for it in items:
                 if isinstance(it, tuple):
@@ -512,7 +512,20 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                     strs.append('fsa_slice_make(NULL, 0U)' if sym is None else f'fsa_slice_make({sym}, {len(it)}U)')
                 else:
                     strs.append(it)
+            return strs
+
+        def render_concat_leaves(leaves, event):
+            strs = concat_leaf_strs(leaves, event)
+            if not strs:
+                return 'fsa_slice_make(NULL, 0U)'
             return _concat_c(strs)
+
+        def _csum_strs_c(strs):
+            if not strs:
+                return 'fsa_rt_csum(rt, fsa_slice_make(NULL, 0U))'
+            if len(strs) == 1:
+                return f'fsa_rt_csum(rt, {strs[0]})'
+            return f'fsa_rt_csumv(rt, (const fsa_slice_t[]){{ {", ".join(strs)} }}, {len(strs)}U)'
 
         def expand(e, event=None):
             if type(e) is bool:
@@ -597,6 +610,11 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 mpa = _match_pack_at_raw(e, byte_cap)
                 if mpa is not None:
                     return _render_pack_at_c(mpa[0], mpa[1], render_expr(mpa[2], event))
+            if op == 'bytes_internet_checksum16':
+                arg0 = e['args'][0]
+                if isinstance(arg0, dict) and arg0.get('op') == 'bytes_concat':
+                    if planning or expr_keys.get((id(arg0), event)) not in shared:
+                        return _csum_strs_c(concat_leaf_strs(raw_concat_leaves(arg0), event))
             args = [render_expr(x, event) for x in e['args']]
             if op in ('eq', 'ne') and infer(e['args'][0], model, event) == 'bytes':
                 fn = f'fsa_slice_eq({args[0]}, {args[1]})'
@@ -676,16 +694,16 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         for inv in model['invariants']:
             render_expr(inv['assert'], None)
 
-        min_expr_len = 48
+        min_expr_len = 64
         planning = False
         candidates = sorted((k for k, n in counts.items() if n >= 2),
                             key=lambda k: (ast_sizes[k], k))
         for k in candidates:
             e, ev = reps[k]
-            if ast_sizes[k] < 3:
+            if ast_sizes[k] < 4:
                 continue
             body_after_sub = expand(e, ev)
-            if len(body_after_sub) >= min_expr_len or (counts[k] >= 3 and len(body_after_sub) >= 32):
+            if len(body_after_sub) >= min_expr_len or (counts[k] >= 3 and len(body_after_sub) >= 44):
                 shared[k] = f'{pfx}_expr_{len(shared)}'
                 shared_bodies[k] = body_after_sub
 
@@ -778,6 +796,10 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 return f'fsa_rt_p32(rt, {args_c[0]})'
             if op_tag == 'bytes_internet_checksum16':
                 return f'fsa_rt_csum(rt, {args_c[0]})'
+            if op_tag == 'csum_n':
+                if len(args_c) == 1:
+                    return f'fsa_rt_csum(rt, {args_c[0]})'
+                return f'fsa_rt_csumv(rt, (const fsa_slice_t[]){{ {", ".join(args_c)} }}, {len(args_c)}U)'
             binary = {'eq': '==', 'ne': '!=', 'le': '<=', 'ge': '>=', 'and': '&&', 'or': '||'}
             if op_tag in binary:
                 return f'({args_c[0]} {binary[op_tag]} {args_c[1]})'
@@ -884,6 +906,16 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                     tag = f'pack_at_{mpa[0]}_{mpa[1]}'
                     ch = (build_ctree(mpa[2], event),)
                     return ('int64_t', tag, ch, apply_strict_op(tag, [ch[0][3]]), 1 + ch[0][4], e, event)
+            if op == 'bytes_internet_checksum16':
+                cnode = build_ctree(e['args'][0], event)
+                if cnode[1] == 'concat_n' and ast_to_helper(e['args'][0], event) is None:
+                    ch = cnode[2]
+                    ec = apply_strict_op('csum_n', [x[3] for x in ch])
+                    return ('int64_t', 'csum_n', ch, ec, 1 + sum(x[4] for x in ch), e, event)
+                ch = (cnode,)
+                ec = apply_strict_op(op, [cnode[3]])
+                ctype = 'fsa_slice_t' if infer(e, model, event) == 'bytes' else 'int64_t'
+                return (ctype, op, ch, ec, 1 + cnode[4], e, event)
             ch = tuple(build_ctree(a, event) for a in e['args'])
             op_tag = op
             if op in ('eq', 'ne') and ch[0][0] == 'fsa_slice_t':
@@ -1717,7 +1749,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 msg_name = p['message']
                 mid = messages.index(msg_name)
                 mfields = model['messages'][msg_name]['fields']
-                ulines.append(f'{indent}if (!*rt->err) {{')
+                ulines.append(f'{indent}if (!*rt->err) {{' if k == 'emit_if' else f'{indent}{{')
                 if (id(act), ev) in etmpl_calls:
                     etname, ptypes, arg_cts = etmpl_calls[(id(act), ev)]
                     et_args = ['m', 'ev', 'ec']

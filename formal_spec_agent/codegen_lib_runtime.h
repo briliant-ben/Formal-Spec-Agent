@@ -166,6 +166,7 @@ FSA_RT_DECL fsa_slice_t fsa_pack8(fsa_arena_t *arena, int64_t n, uint16_t byte_c
 FSA_RT_DECL fsa_slice_t fsa_pack16be(fsa_arena_t *arena, int64_t n, uint16_t byte_cap, int *err);
 FSA_RT_DECL fsa_slice_t fsa_pack32be(fsa_arena_t *arena, int64_t n, uint16_t byte_cap, int *err);
 FSA_RT_DECL int64_t fsa_checksum16(fsa_slice_t a, uint16_t byte_cap, int *err);
+FSA_RT_DECL int64_t fsa_checksum16v(const fsa_slice_t *parts, size_t n, uint16_t byte_cap, int *err);
 FSA_RT_DECL void fsa_buf_assign(uint8_t *dst, uint16_t *dst_len, uint16_t cap, fsa_slice_t src, int *err);
 FSA_RT_DECL void fsa_zero_svars(int64_t *v, const uint8_t *idxs, size_t n);
 FSA_RT_DECL int fsa_valid_utf8(const uint8_t *s, size_t n);
@@ -175,6 +176,7 @@ FSA_RT_DECL int fsa_norm_event_args(
     const fsa_val_t *args, int nargs, uint16_t byte_cap, fsa_val_t *ev_norm);
 #ifndef FSA_RT_INLINE_OVF
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(FSA_RUNTIME_COMPACT_OVF) && \
+    !defined(__OPTIMIZE_SIZE__) && \
     (defined(__LP64__) || defined(_WIN64) || (defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ >= 8))
 #define FSA_RT_INLINE_OVF 1
 #else
@@ -213,6 +215,7 @@ FSA_RT_DECL fsa_slice_t fsa_rt_p8(const fsa_rt_ctx_t *rt, int64_t n);
 FSA_RT_DECL fsa_slice_t fsa_rt_p16(const fsa_rt_ctx_t *rt, int64_t n);
 FSA_RT_DECL fsa_slice_t fsa_rt_p32(const fsa_rt_ctx_t *rt, int64_t n);
 FSA_RT_DECL int64_t fsa_rt_csum(const fsa_rt_ctx_t *rt, fsa_slice_t a);
+FSA_RT_DECL int64_t fsa_rt_csumv(const fsa_rt_ctx_t *rt, const fsa_slice_t *parts, size_t n);
 FSA_RT_DECL void fsa_rt_assign(const fsa_rt_ctx_t *rt, uint8_t *dst, uint16_t *dst_len, uint16_t cap, fsa_slice_t src);
 FSA_RT_DECL void fsa_rt_pe_bytes(const fsa_rt_ctx_t *rt, fsa_val_t *dst, fsa_slice_t bs, int has_cb);
 
@@ -435,6 +438,48 @@ FSA_RT_DEF int64_t fsa_checksum16(fsa_slice_t a, uint16_t byte_cap, int *err) {
     return (int64_t)(UINT64_C(0xFFFF) - acc);
 }
 
+FSA_RT_DEF int64_t fsa_checksum16v(const fsa_slice_t *parts, size_t n, uint16_t byte_cap, int *err) {
+    if (err && *err) return 0;
+    size_t total = 0U;
+    for (size_t k = 0U; k < n; k++) {
+        if ((size_t)parts[k].len > (size_t)byte_cap - total) {
+            if (err && !*err) *err = FSA_ERR_BYTE_CAP;
+            return 0;
+        }
+        total += (size_t)parts[k].len;
+    }
+    uint64_t acc = 0;
+    int odd = 0;
+    for (size_t k = 0U; k < n; k++) {
+        size_t slen = (size_t)parts[k].len;
+        if (slen == 0U) continue;
+        const uint8_t *p = parts[k].ptr;
+        size_t i = 0U;
+        if (odd) {
+            acc += (uint64_t)p[0];
+            odd = 0;
+            i = 1U;
+        }
+        for (; i + 8U <= slen; i += 8U) {
+            acc += (((uint64_t)p[i] << 8) | (uint64_t)p[i + 1U]) +
+                   (((uint64_t)p[i + 2U] << 8) | (uint64_t)p[i + 3U]) +
+                   (((uint64_t)p[i + 4U] << 8) | (uint64_t)p[i + 5U]) +
+                   (((uint64_t)p[i + 6U] << 8) | (uint64_t)p[i + 7U]);
+        }
+        for (; i + 1U < slen; i += 2U) {
+            acc += ((uint64_t)p[i] << 8) | (uint64_t)p[i + 1U];
+        }
+        if (i < slen) {
+            acc += ((uint64_t)p[i] << 8);
+            odd = 1;
+        }
+    }
+    while (acc >> 16) {
+        acc = (acc & UINT64_C(0xFFFF)) + (acc >> 16);
+    }
+    return (int64_t)(UINT64_C(0xFFFF) - acc);
+}
+
 FSA_RT_DEF void fsa_buf_assign(uint8_t *dst, uint16_t *dst_len, uint16_t cap, fsa_slice_t src, int *err) {
     if (src.len > cap) {
         if (err && !*err) *err = FSA_ERR_BYTE_CAP;
@@ -574,6 +619,10 @@ FSA_RT_DEF fsa_slice_t fsa_rt_p32(const fsa_rt_ctx_t *rt, int64_t n) {
 
 FSA_RT_DEF int64_t fsa_rt_csum(const fsa_rt_ctx_t *rt, fsa_slice_t a) {
     return fsa_checksum16(a, rt->byte_cap, rt->err);
+}
+
+FSA_RT_DEF int64_t fsa_rt_csumv(const fsa_rt_ctx_t *rt, const fsa_slice_t *parts, size_t n) {
+    return fsa_checksum16v(parts, n, rt->byte_cap, rt->err);
 }
 
 FSA_RT_DEF void fsa_rt_assign(const fsa_rt_ctx_t *rt, uint8_t *dst, uint16_t *dst_len, uint16_t cap, fsa_slice_t src) {
