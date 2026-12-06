@@ -1161,8 +1161,10 @@ int main(void) {
             out_dir = root / 'gen'
             codegen_lib.generate_lib(mp, out_dir, prefix='etc0', byte_cap=128, arena_cap=1024, fast_dispatch=True)
             c_src = (out_dir / 'etc0.c').read_text(encoding='utf-8')
-            self.assertIn('etc0_tmpl_0(', c_src)
-            self.assertIn('FSA_SIZE_NOINLINE', c_src)
+            self.assertIn('etc0_etmpl_0(', c_src)
+            self.assertIn('_tcse_0', c_src)
+            self.assertIn('etc0_eval_ctx_t', c_src)
+            self.assertIn('(cx)', c_src)
             drv = root / 'drv.c'
             drv.write_text('''
 #include <assert.h>

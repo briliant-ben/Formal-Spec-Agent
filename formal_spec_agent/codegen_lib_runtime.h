@@ -187,14 +187,6 @@ FSA_RT_DECL int fsa_norm_event_args(
 #endif
 #endif
 
-#ifndef FSA_SIZE_NOINLINE
-#if defined(__OPTIMIZE_SIZE__) && (defined(__GNUC__) || defined(__clang__))
-#define FSA_SIZE_NOINLINE __attribute__((noinline))
-#else
-#define FSA_SIZE_NOINLINE
-#endif
-#endif
-
 #if FSA_RT_INLINE_OVF
 FSA_RT_DECL int64_t fsa_rt_ovf_slow(const fsa_rt_ctx_t *rt);
 static inline int64_t fsa_rt_add(const fsa_rt_ctx_t *rt, int64_t a, int64_t b) {

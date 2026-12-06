@@ -887,7 +887,7 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         fst = _state_enum_sym(tmod, tmod['free_state'])
         if tmod['optional']:
             c.append(f'#if {_en_mac(tmid)}')
-        c.append(f'static FSA_SIZE_NOINLINE int {pfx}_fork_{fidx}({pfx}_system_t *sys, int target_slot) {{')
+        c.append(f'static int {pfx}_fork_{fidx}({pfx}_system_t *sys, int target_slot) {{')
         c.append('    int child = -1;')
         bk_var = step_cfg.get('backlog_var')
         if bk_var:
