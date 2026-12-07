@@ -298,6 +298,7 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         '',
         'typedef struct {',
         '    uint8_t src_mod;',
+        '    uint8_t in_arena;',
         '    uint16_t src_slot;',
         '    int msg_id;',
         '    int nfields;',
@@ -344,6 +345,11 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         f'    {pfx}_saved_union_t shared_saved;',
         f'    {pfx}_host_output_fn on_output;',
         '    void *output_ctx;',
+        '    uint32_t arena_used;',
+        '    uint8_t *arena_hr_ptr;',
+        '    uint16_t arena_hr_len;',
+        '    uint16_t arena_hr_avail;',
+        '    uint8_t arena_queued;',
         '    int bus_overflow;',
         '    int initialized;',
         f'}} {pfx}_system_t;',
@@ -501,6 +507,7 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         f'    {pfx}_system_t *sys;',
         '    uint8_t src_mod;',
         '    uint16_t src_slot;',
+        '    fsa_arena_t *arena;',
         f'}} {pfx}_emit_ctx_t;',
         '',
         f'static int {pfx}_try_direct_output({pfx}_system_t *sys, uint8_t src_mod, uint16_t src_slot, int msg_id, const fsa_val_t *fields, int nfields);',
@@ -518,6 +525,45 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         f'    if (sys->bus_count >= {PFX}_BUS_QUEUE_CAP) {{',
         '        sys->bus_overflow = 1;',
         '        return;',
+        '    }',
+        f'    if (ec->arena != NULL && !ec->arena->no_retain && sys->bus_count == 0U && !sys->arena_queued &&',
+        f'        ec->arena->used <= (uint32_t)({PFX}_SHARED_ARENA_CAP / 2U)) {{',
+        '        uintptr_t base = (uintptr_t)sys->shared_arena_buf;',
+        '        uint32_t aused = ec->arena->used;',
+        '        int all_in = 1;',
+        '        for (int i = 0; i < nfields; i++) {',
+        '            if (fields[i].kind == FSA_KIND_BYTES && fields[i].bytes.len > 0U) {',
+        '                const uint8_t *fp = fields[i].bytes.ptr;',
+        '                uintptr_t faddr = (uintptr_t)fp;',
+        '                if (!fp || faddr < base) { all_in = 0; break; }',
+        '                size_t off_a = (size_t)(faddr - base);',
+        '                if (off_a > (size_t)aused || (size_t)aused - off_a < (size_t)fields[i].bytes.len) {',
+        '                    all_in = 0;',
+        '                    break;',
+        '                }',
+        '            }',
+        '        }',
+        '        if (all_in) {',
+        f'            {pfx}_bus_item_t *it = &sys->bus[sys->bus_tail];',
+        '            it->src_mod = ec->src_mod;',
+        '            it->in_arena = 1U;',
+        '            it->src_slot = ec->src_slot;',
+        '            it->msg_id = msg_id;',
+        '            it->nfields = nfields;',
+        '            it->pool_off = 0U;',
+        '            it->pool_len = 0U;',
+        '            for (int i = 0; i < nfields; i++) {',
+        '                it->fields[i] = fields[i];',
+        '            }',
+        f'            sys->bus_tail = (uint16_t)((sys->bus_tail + 1U) % (uint16_t){PFX}_BUS_QUEUE_CAP);',
+        '            sys->bus_count++;',
+        '            sys->arena_used = aused;',
+        '            sys->arena_hr_ptr = ec->arena->hr_ptr;',
+        '            sys->arena_hr_len = ec->arena->hr_len;',
+        '            sys->arena_hr_avail = ec->arena->hr_avail;',
+        '            sys->arena_queued = 1U;',
+        '            return;',
+        '        }',
         '    }',
         '    uint32_t need = 0U;',
         '    for (int i = 0; i < nfields; i++) {',
@@ -559,6 +605,7 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         '    }',
         f'    {pfx}_bus_item_t *it = &sys->bus[sys->bus_tail];',
         '    it->src_mod = ec->src_mod;',
+        '    it->in_arena = 0U;',
         '    it->src_slot = ec->src_slot;',
         '    it->msg_id = msg_id;',
         '    it->nfields = nfields;',
@@ -624,9 +671,14 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         f'static int {pfx}_step_mod({pfx}_system_t *sys, int mod_id, int slot, int64_t now_ms, int event, '
         f'const fsa_val_t *args, int nargs) {{',
         '    if (!sys || slot < 0) return -FSA_ERR_INVALID_ARG;',
-        f'    fsa_arena_t arena = {{ sys->shared_arena_buf, 0U, (uint32_t){PFX}_SHARED_ARENA_CAP }};',
-        f'    {pfx}_emit_ctx_t ec = {{ sys, (uint8_t)mod_id, (uint16_t)slot }};',
+        f'    fsa_arena_t arena = fsa_arena_make(sys->shared_arena_buf, (uint32_t){PFX}_SHARED_ARENA_CAP);',
+        '    arena.used = sys->arena_used;',
+        '    arena.hr_ptr = sys->arena_hr_ptr;',
+        '    arena.hr_len = sys->arena_hr_len;',
+        '    arena.hr_avail = sys->arena_hr_avail;',
+        f'    {pfx}_emit_ctx_t ec = {{ sys, (uint8_t)mod_id, (uint16_t)slot, &arena }};',
         '    (void)now_ms; (void)event; (void)args; (void)nargs; (void)arena; (void)ec;',
+        '    int rc = -FSA_ERR_INVALID_ARG;',
         '    switch (mod_id) {',
     ])
     for mid in mod_order:
@@ -639,14 +691,25 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         c.extend([
             f'        case {mod_enum}:',
             f'            if (slot >= {_cap_mac(mid)}) return -FSA_ERR_INVALID_ARG;',
-            f'            return {mp["prefix"]}_step_ws(&sys->m_{mid}[slot], now_ms, event, args, nargs, '
+            f'            rc = {mp["prefix"]}_step_ws(&sys->m_{mid}[slot], now_ms, event, args, nargs, '
             f'{pfx}_on_mod_emit, &ec, &arena, &sys->shared_saved.{mid}, NULL);',
+            '            break;',
         ])
         if mp['optional']:
             c.append('#endif')
     c.extend([
         '        default: return -FSA_ERR_INVALID_ARG;',
         '    }',
+        '    if (rc == FSA_OK) {',
+        '        sys->arena_hr_ptr = arena.hr_ptr;',
+        '        sys->arena_hr_len = arena.hr_len;',
+        '        sys->arena_hr_avail = arena.hr_avail;',
+        '    } else if (!sys->arena_queued) {',
+        '        sys->arena_hr_ptr = NULL;',
+        '        sys->arena_hr_len = 0U;',
+        '        sys->arena_hr_avail = 0U;',
+        '    }',
+        '    return rc;',
         '}',
         '',
     ])
@@ -1135,6 +1198,7 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         f'        const {pfx}_bus_item_t *it = &item;',
         f'        sys->bus_head = (uint16_t)((sys->bus_head + 1U) % (uint16_t){PFX}_BUS_QUEUE_CAP);',
         '        sys->bus_count--;',
+        '        if (it->in_arena) sys->arena_queued = 0U;',
     ])
     if max_msgs > 0:
         c.extend([
@@ -1178,6 +1242,12 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         '                sys->bus_pool_tail = 0U;',
         '                sys->bus_pool_used = 0U;',
         '            }',
+        '        }',
+        '        if (!sys->arena_queued) {',
+        '            sys->arena_used = 0U;',
+        '            sys->arena_hr_ptr = NULL;',
+        '            sys->arena_hr_len = 0U;',
+        '            sys->arena_hr_avail = 0U;',
         '        }',
         '    }',
         '}',
@@ -1298,8 +1368,10 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         c.append(f'        for (int i = 0; i < {_cap_mac(mid)}; i++) {{')
         c.append(f'            int64_t d = {mp["prefix"]}_next_due_ms(&sys->m_{mid}[i]);')
         c.append('            if (d >= 0 && d <= now_ms) {')
-        c.append(f'                fsa_arena_t arena = {{ sys->shared_arena_buf, 0U, (uint32_t){PFX}_SHARED_ARENA_CAP }};')
-        c.append(f'                {pfx}_emit_ctx_t ec = {{ sys, (uint8_t){mod_enum}, (uint16_t)i }};')
+        c.append(f'                fsa_arena_t arena = fsa_arena_make(sys->shared_arena_buf, (uint32_t){PFX}_SHARED_ARENA_CAP);')
+        c.append('                arena.used = sys->arena_used;')
+        c.append('                arena.no_retain = 1U;')
+        c.append(f'                {pfx}_emit_ctx_t ec = {{ sys, (uint8_t){mod_enum}, (uint16_t)i, NULL }};')
         c.append(f'                int rc = {mp["prefix"]}_tick_one_ws(&sys->m_{mid}[i], now_ms, {pfx}_on_mod_emit, &ec, &arena, &sys->shared_saved.{mid}, NULL);')
         c.append('                if (rc < 0) return rc;')
         c.append('                if (rc > 0) { progressed = 1; steps++; }')
@@ -1339,6 +1411,12 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
     c.extend([
         f'    int rc = {pfx}_step_mod(sys, mod_id, slot, now_ms, event, args, nargs);',
         f'    if (rc == FSA_OK) {pfx}_drain_bus(sys, now_ms);',
+        '    else if (!sys->arena_queued) {',
+        '        sys->arena_used = 0U;',
+        '        sys->arena_hr_ptr = NULL;',
+        '        sys->arena_hr_len = 0U;',
+        '        sys->arena_hr_avail = 0U;',
+        '    }',
     ])
     if hooks.get('actor'):
         c.append(f'#if {PFX}_ENABLE_ACTOR_HOOKS')

@@ -1064,11 +1064,36 @@ int main(void) {{
         int64_t split = fsa_checksum16v(ps, 2U, 256U, &err);
         assert(err == FSA_OK && full == split);
     }}
+    /* 32-bit end-around carry boundary edge cases (all-0xFF and overflow-wrap) */
+    uint8_t all_ff[68];
+    memset(all_ff, 0xFF, sizeof(all_ff));
+    int ff_lens[3] = {{ 4, 16, 64 }};
+    for (int idx = 0; idx < 3; idx++) {{
+        int l = ff_lens[idx];
+        for (int align = 0; align < 4; align++) {{
+            int err = FSA_OK;
+            assert(fsa_checksum16(fsa_slice_make(all_ff + align, (uint16_t)l), 256U, &err) == 0);
+            assert(err == FSA_OK);
+            fsa_slice_t fp[2] = {{
+                fsa_slice_make(all_ff + align, (uint16_t)(l / 2 + 1)),
+                fsa_slice_make(all_ff + align, (uint16_t)(l / 2 - 1)),
+            }};
+            assert(fsa_checksum16v(fp, 2U, 256U, &err) == 0 && err == FSA_OK);
+        }}
+    }}
+    static const uint8_t carry_wrap[6] = {{ 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x01 }};
+    for (int sp = 0; sp <= 6; sp++) {{
+        int err = FSA_OK;
+        assert(fsa_checksum16(fsa_slice_make(carry_wrap, 6U), 256U, &err) == {internet_checksum16(bytes([0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x01]))});
+        assert(err == FSA_OK);
+        fsa_slice_t cw[2] = {{ fsa_slice_make(carry_wrap, (uint16_t)sp), fsa_slice_make(carry_wrap + sp, (uint16_t)(6 - sp)) }};
+        assert(fsa_checksum16v(cw, 2U, 256U, &err) == {internet_checksum16(bytes([0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x01]))} && err == FSA_OK);
+    }}
     /* fsa_rt_bvar_append semantics */
     uint8_t buf[16];
     uint16_t blen = 3U;
     uint8_t arena_buf[64];
-    fsa_arena_t arena = {{ arena_buf, 0U, sizeof(arena_buf) }};
+    fsa_arena_t arena = fsa_arena_make(arena_buf, (uint32_t)sizeof(arena_buf));
     int err = FSA_OK;
     fsa_rt_ctx_t rt = {{ &arena, &err, 12U, NULL }};
     memcpy(buf, "abc", 3U);
@@ -1278,6 +1303,333 @@ int main(void) {
                 exe = root / ('gm_strict' if strict_flag else 'gm_fast')
                 _compile([CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-Os', *strict_flag,
                           '-I', str(out), str(out / 'fsa_gm.c'), str(drv), '-o', str(exe)])
+                subprocess.run([str(exe)], check=True)
+
+    def test_concat_len_cap_folding_and_pe_bytes_zero_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cat_len = B.b_len(B.b_concat(B.pack16be(1), B.pack16be(2), B.ev('pkt')))
+            mod_m = {
+                'ir_version': '0.6', 'semantics': 'flat-efsm-atomic-ordered-v1', 'protocol': 'len-cap',
+                'scope': {'terminal_states': [], 'excluded': ['test']},
+                'states': ['RUN'], 'initial_state': 'RUN',
+                'requirements': {'REQ_L0': {'source': 's#l0', 'interpretation': 'lencap'}},
+                'variables': {'total': {'type': 'int', 'initial': 0}},
+                'events': {'go': {'origin': 'application', 'fields': {'pkt': 'bytes'}}},
+                'messages': {'out': {'fields': {'frame': 'bytes', 'ext': 'bytes'}}},
+                'timers': {},
+                'transitions': [
+                    B.rule('L.A', 'RUN', 'RUN', 'go', True, [
+                        B.act_set('total', cat_len),
+                        B.act_emit('out',
+                                   frame=B.b_concat(B.pack16be(cat_len), B.ev('pkt')),
+                                   ext=B.ev('pkt')),
+                    ], ['REQ_L0']),
+                ],
+                'invariants': [],
+            }
+            (root / 'lencap.json').write_text(json.dumps(mod_m), encoding='utf-8')
+            out = root / 'gen'
+            codegen_lib.generate_lib(root / 'lencap.json', out, prefix='fsa_lc', byte_cap=32, arena_cap=512)
+            lc_c = (out / 'fsa_lc.c').read_text(encoding='utf-8')
+            self.assertIn('fsa_rt_len_cap(', lc_c)
+            # Only the actual emitted `frame` concatenation should materialize in the arena;
+            # computing `cat_len` must NOT materialize a temporary concat slice.
+            self.assertEqual(lc_c.count('fsa_rt_cat(') + lc_c.count('fsa_rt_catv(')
+                             + lc_c.count('fsa_rt_cat3(') + lc_c.count('fsa_rt_cat4('), 1)
+
+            drv = root / 'lc_drv.c'
+            drv.write_text('''
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include "fsa_lc.h"
+
+typedef struct {
+    const fsa_arena_t *arena;
+    const uint8_t *ext_in;
+    int seen;
+    uint32_t emit_used;
+    uint8_t frame[32];
+    uint16_t frame_len;
+} emit_ctx_t;
+
+static void on_emit(void *ctx_p, int msg_id, const fsa_val_t *args, int nargs) {
+    emit_ctx_t *ec = (emit_ctx_t *)ctx_p;
+    assert(msg_id == FSA_LC_MSG_OUT && nargs == 2);
+    assert(args[0].kind == FSA_KIND_BYTES && args[1].kind == FSA_KIND_BYTES);
+    /* frame is arena-allocated already: fsa_rt_pe_bytes must not duplicate it;
+       ext came from external input buffer and must be copied into the arena. */
+    assert(args[0].bytes.ptr >= ec->arena->buf &&
+           args[0].bytes.ptr < ec->arena->buf + ec->arena->used);
+    assert(args[1].bytes.ptr >= ec->arena->buf &&
+           args[1].bytes.ptr < ec->arena->buf + ec->arena->used);
+    assert(args[1].bytes.ptr != ec->ext_in);
+    ec->emit_used = ec->arena->used;
+    ec->frame_len = args[0].bytes.len;
+    memcpy(ec->frame, args[0].bytes.ptr, ec->frame_len);
+    ec->seen++;
+}
+
+int main(void) {
+    fsa_lc_machine_t m;
+    assert(fsa_lc_init(&m) == FSA_OK);
+    uint8_t scratch[512];
+    fsa_arena_t arena = fsa_arena_make(scratch, (uint32_t)sizeof(scratch));
+    uint8_t pkt10[10];
+    for (int i = 0; i < 10; i++) pkt10[i] = (uint8_t)(0x40 + i);
+    fsa_val_t a1[1] = { fsa_val_bytes(pkt10, 10U) };
+    emit_ctx_t ec = { &arena, pkt10, 0, 0U, {0}, 0U };
+    assert(fsa_lc_step_with_arena(&m, 1, FSA_LC_EV_GO, a1, 1, on_emit, &ec, &arena, NULL) == FSA_OK);
+    assert(m.v[0] == 14 && ec.seen == 1);
+    /* 12B frame + 10B ext = 22B (pack16be stack-packed, no duplicate 12B copy of frame) */
+    assert(ec.emit_used == 22U);
+    assert(ec.frame_len == 12U && ec.frame[0] == 0U && ec.frame[1] == 14U);
+    assert(memcmp(ec.frame + 2, pkt10, 10U) == 0);
+
+    uint8_t pkt30[30];
+    memset(pkt30, 0x55, sizeof(pkt30));
+    fsa_val_t a2[1] = { fsa_val_bytes(pkt30, 30U) };
+    int rc = fsa_lc_step_with_arena(&m, 2, FSA_LC_EV_GO, a2, 1, on_emit, &ec, &arena, NULL);
+    assert(rc == -FSA_ERR_BYTE_CAP);
+    return 0;
+}
+''', encoding='utf-8')
+            for strict_flag in ([], ['-DFSA_STRICT=1']):
+                exe = root / ('lc_strict' if strict_flag else 'lc_fast')
+                _compile([CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-Os', *strict_flag,
+                          '-I', str(out), str(out / 'fsa_lc.c'), str(drv), '-o', str(exe)])
+                subprocess.run([str(exe)], check=True)
+
+    def test_zero_copy_arena_bus_and_headroom_prepend(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mod_a = {
+                'ir_version': '0.6', 'semantics': 'flat-efsm-atomic-ordered-v1', 'protocol': 'zc-a',
+                'scope': {'terminal_states': [], 'excluded': ['test']},
+                'states': ['RUN'], 'initial_state': 'RUN',
+                'requirements': {'REQ_Z0': {'source': 's#z0', 'interpretation': 'a'}},
+                'variables': {},
+                'events': {'send': {'origin': 'application', 'fields': {'payload': 'bytes'}}},
+                'messages': {'out_a': {'fields': {'pkt': 'bytes'}}},
+                'timers': {},
+                'transitions': [
+                    B.rule('A.TX', 'RUN', 'RUN', 'send', True, [
+                        B.act_emit('out_a', pkt=B.b_concat(
+                            B.pack32be(0x11223344),
+                            B.pack32be(B.b_len(B.ev('payload'))),
+                            B.ev('payload'),
+                        )),
+                    ], ['REQ_Z0']),
+                ],
+                'invariants': [],
+            }
+            mod_b = {
+                'ir_version': '0.6', 'semantics': 'flat-efsm-atomic-ordered-v1', 'protocol': 'zc-b',
+                'scope': {'terminal_states': [], 'excluded': ['test']},
+                'states': ['RUN'], 'initial_state': 'RUN',
+                'requirements': {'REQ_Z1': {'source': 's#z1', 'interpretation': 'b'}},
+                'variables': {'tmr_cnt': {'type': 'int', 'initial': 0}},
+                'events': {
+                    'in_a': {'origin': 'application', 'fields': {'pkt': 'bytes'}},
+                    'arm': {'origin': 'application', 'fields': {}},
+                    'on_t0': {'origin': 'timer', 'fields': {}},
+                },
+                'messages': {
+                    'out_b': {'fields': {'pkt': 'bytes'}},
+                    'tmr_msg': {'fields': {'tag': 'bytes'}},
+                },
+                'timers': {'t0': {'event': 'on_t0'}},
+                'transitions': [
+                    B.rule('B.ARM', 'RUN', 'RUN', 'arm', True, [B.act_arm('t0', 10)], ['REQ_Z1']),
+                    B.rule('B.TX', 'RUN', 'RUN', 'in_a', True, [
+                        B.act_emit('out_b', pkt=B.b_concat(
+                            B.pack32be(0xAABBCCDD),
+                            B.pack32be(0x55667788),
+                            B.b_slice(B.ev('pkt'), 0, 1500),
+                        )),
+                    ], ['REQ_Z1']),
+                    B.rule('B.TMR', 'RUN', 'RUN', 'on_t0', True, [
+                        B.act_set('tmr_cnt', B.add_(B.var('tmr_cnt'), 1)),
+                        B.act_emit('tmr_msg', tag=B.b_concat(
+                            B.pack32be(0xCAFEBABE),
+                            B.pack32be(B.var('tmr_cnt')),
+                            B.bytes_lit(b'TIMER_PAYLOAD_01'),
+                        )),
+                    ], ['REQ_Z1']),
+                ],
+                'invariants': [],
+            }
+            mod_c = {
+                'ir_version': '0.6', 'semantics': 'flat-efsm-atomic-ordered-v1', 'protocol': 'zc-c',
+                'scope': {'terminal_states': [], 'excluded': ['test']},
+                'states': ['RUN'], 'initial_state': 'RUN',
+                'requirements': {'REQ_Z2': {'source': 's#z2', 'interpretation': 'c'}},
+                'variables': {'seen_tmr': {'type': 'int', 'initial': 0}},
+                'events': {
+                    'in_b': {'origin': 'application', 'fields': {'pkt': 'bytes'}},
+                    'tmr_in': {'origin': 'application', 'fields': {'tag': 'bytes'}},
+                },
+                'messages': {
+                    'frame_out': {'fields': {'frame': 'bytes'}},
+                    'tmr_out': {'fields': {'tag': 'bytes'}},
+                },
+                'timers': {},
+                'transitions': [
+                    B.rule('C.TX', 'RUN', 'RUN', 'in_b', True, [
+                        B.act_emit('frame_out', frame=B.b_concat(
+                            B.bytes_lit(b'\xDE\xAD\xBE\xEF\x01\x02'),
+                            B.pack32be(0x090A0B0C),
+                            B.b_slice(B.ev('pkt'), 0, 1500),
+                        )),
+                    ], ['REQ_Z2']),
+                    B.rule('C.TMR', 'RUN', 'RUN', 'tmr_in', True, [
+                        B.act_set('seen_tmr', B.add_(B.var('seen_tmr'), 1)),
+                        B.act_emit('tmr_out', tag=B.ev('tag')),
+                    ], ['REQ_Z2']),
+                ],
+                'invariants': [],
+            }
+            B.validate_and_dump(mod_a, root / 'mod_a.json')
+            B.validate_and_dump(mod_b, root / 'mod_b.json')
+            B.validate_and_dump(mod_c, root / 'mod_c.json')
+            recipe = {
+                'schema': 'fsa-system-v1',
+                'system_name': 'zc_stack',
+                'bus_queue_cap': 8,
+                'bus_byte_cap': 2048,
+                'modules': {
+                    'mod_a': {'model': 'mod_a.json', 'prefix': 'zc_a', 'capacity': 1, 'byte_cap': 1500, 'arena_cap': 4096},
+                    'mod_b': {'model': 'mod_b.json', 'prefix': 'zc_b', 'capacity': 1, 'byte_cap': 1500, 'arena_cap': 4096},
+                    'mod_c': {'model': 'mod_c.json', 'prefix': 'zc_c', 'capacity': 1, 'byte_cap': 1500, 'arena_cap': 4096},
+                },
+                'host_outputs': ['FRAME', 'TMR'],
+                'routes': {
+                    'mod_a.out_a': {'kind': 'singleton', 'target': 'mod_b', 'event': 'in_a', 'args': [{'from_field': 'pkt'}]},
+                    'mod_b.out_b': {'kind': 'singleton', 'target': 'mod_c', 'event': 'in_b', 'args': [{'from_field': 'pkt'}]},
+                    'mod_b.tmr_msg': {'kind': 'singleton', 'target': 'mod_c', 'event': 'tmr_in', 'args': [{'from_field': 'tag'}]},
+                    'mod_c.frame_out': {'kind': 'host_out', 'out_id': 'FRAME'},
+                    'mod_c.tmr_out': {'kind': 'host_out', 'out_id': 'TMR'},
+                },
+                'entrypoints': [
+                    {'name': 'send', 'target': 'mod_a', 'slot_mode': 'singleton', 'event': 'send', 'params': [{'name': 'payload', 'type': 'bytes'}]},
+                    {'name': 'arm_b', 'target': 'mod_b', 'slot_mode': 'singleton', 'event': 'arm', 'params': []},
+                ],
+            }
+            (root / 'recipe.json').write_text(json.dumps(recipe), encoding='utf-8')
+            gen = root / 'gen'
+            system_codegen.generate_system(root / 'recipe.json', gen)
+            for fname in ('zc_a.c', 'zc_b.c', 'zc_c.c'):
+                self.assertNotIn('fsa_rt_p32(', (gen / fname).read_text(encoding='utf-8'))
+
+            drv = root / 'zc_drv.c'
+            drv.write_text('''
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include "zc_stack.h"
+
+typedef struct {
+    zc_stack_system_t *sys;
+    int frame_cnt;
+    int tmr_cnt;
+    uint16_t frame_len;
+    uint8_t frame[512];
+    const uint8_t *frame_ptr;
+    uint8_t tmr[64];
+    uint16_t tmr_len;
+} zc_out_t;
+
+static void on_out(void *ctx, int out_id, uint16_t slot, const fsa_val_t *f, int nf) {
+    (void)slot;
+    zc_out_t *o = (zc_out_t *)ctx;
+    assert(nf == 1 && f[0].kind == FSA_KIND_BYTES);
+    if (out_id == ZC_STACK_OUT_FRAME) {
+        assert(f[0].bytes.len <= sizeof(o->frame));
+        o->frame_ptr = f[0].bytes.ptr;
+        o->frame_len = f[0].bytes.len;
+        memcpy(o->frame, f[0].bytes.ptr, f[0].bytes.len);
+        o->frame_cnt++;
+    } else if (out_id == ZC_STACK_OUT_TMR) {
+        assert(f[0].bytes.len <= sizeof(o->tmr));
+        o->tmr_len = f[0].bytes.len;
+        memcpy(o->tmr, f[0].bytes.ptr, f[0].bytes.len);
+        o->tmr_cnt++;
+    }
+}
+
+int main(void) {
+    static zc_stack_system_t sys;
+    zc_out_t out;
+    memset(&out, 0, sizeof(out));
+    out.sys = &sys;
+    assert(zc_stack_init(&sys, on_out, &out) == FSA_OK);
+
+    uint8_t payload[256];
+    for (int i = 0; i < 256; i++) payload[i] = (uint8_t)(i ^ 0xA5);
+
+    /* 1. Single zero-copy chain: mod_a -> mod_b -> mod_c -> FRAME */
+    assert(zc_stack_send(&sys, 1, payload, 256U) == FSA_OK);
+    assert(out.frame_cnt == 1 && out.tmr_cnt == 0);
+    assert(out.frame_len == 10U + 8U + 8U + 256U);
+    static const uint8_t exp_hdr[26] = {
+        0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x09, 0x0A, 0x0B, 0x0C,
+        0xAA, 0xBB, 0xCC, 0xDD, 0x55, 0x66, 0x77, 0x88,
+        0x11, 0x22, 0x33, 0x44, 0x00, 0x00, 0x01, 0x00
+    };
+    assert(memcmp(out.frame, exp_hdr, 26U) == 0);
+    assert(memcmp(out.frame + 26, payload, 256U) == 0);
+    assert(sys.arena_used == 0U && !sys.arena_queued && sys.bus_count == 0U && sys.bus_pool_used == 0U);
+#ifndef FSA_STRICT
+    /* Fast mode: frame emitted directly out of shared_arena_buf with zero bus_pool copies,
+       and payload stayed right at offset 64 (headroom) + 8 (mod_a hdr) + tiny p32 bytes */
+    assert(out.frame_ptr >= sys.shared_arena_buf &&
+           out.frame_ptr < sys.shared_arena_buf + ZC_STACK_SHARED_ARENA_CAP);
+    assert((size_t)(out.frame_ptr - sys.shared_arena_buf) >= 64U - 18U);
+#endif
+
+    /* 2. Double-prepend safety on same slice X */
+    uint8_t abuf[512];
+    fsa_arena_t a = fsa_arena_make(abuf, (uint32_t)sizeof(abuf));
+    int err = FSA_OK;
+    fsa_slice_t base_parts[2] = { fsa_pack32be(&a, 0x12345678, 1500, &err), fsa_slice_make(payload, 32U) };
+    fsa_slice_t x = fsa_concatv(&a, base_parts, 2U, 1500, &err);
+    assert(err == FSA_OK && x.len == 36U);
+    uint8_t h1[4] = { 1, 2, 3, 4 };
+    uint8_t h2[4] = { 9, 8, 7, 6 };
+    fsa_slice_t p1[2] = { fsa_slice_make(h1, 4U), x };
+    fsa_slice_t c1 = fsa_concatv(&a, p1, 2U, 1500, &err);
+    fsa_slice_t p2[2] = { fsa_slice_make(h2, 4U), x };
+    fsa_slice_t c2 = fsa_concatv(&a, p2, 2U, 1500, &err);
+    assert(err == FSA_OK && c1.len == 40U && c2.len == 40U);
+    assert(memcmp(c1.ptr, h1, 4U) == 0 && memcmp(c1.ptr + 8U, payload, 32U) == 0);
+    assert(memcmp(c2.ptr, h2, 4U) == 0 && memcmp(c2.ptr + 8U, payload, 32U) == 0);
+
+    /* 3. Timer-coincident _advance inside mod_b does not corrupt mod_a queued frame or timer emit */
+    assert(zc_stack_arm_b(&sys, 2) == FSA_OK);
+    assert(zc_stack_send(&sys, 20, payload, 256U) == FSA_OK);
+    assert(out.frame_cnt == 2 && out.tmr_cnt == 1);
+    assert(out.frame_len == 282U && memcmp(out.frame, exp_hdr, 26U) == 0 && memcmp(out.frame + 26, payload, 256U) == 0);
+    static const uint8_t exp_tmr[24] = {
+        0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x01,
+        'T','I','M','E','R','_','P','A','Y','L','O','A','D','_','0','1'
+    };
+    assert(out.tmr_len == 24U && memcmp(out.tmr, exp_tmr, 24U) == 0);
+    assert(sys.m_mod_c[0].v[0] == 1);
+    return 0;
+}
+''', encoding='utf-8')
+            src_files = [
+                str(gen / 'zc_a.c'),
+                str(gen / 'zc_b.c'),
+                str(gen / 'zc_c.c'),
+                str(gen / 'zc_stack.c'),
+                str(drv),
+            ]
+            for label, extra in (('fast', ['-O2']), ('strict', ['-O2', '-DFSA_STRICT=1']),
+                                 ('fast_asan', ['-O1', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer'])):
+                exe = root / f'zc_{label}'
+                _compile([CC, '-std=c99', '-Wall', '-Wextra', '-Werror', *extra, '-I', str(gen), *src_files, '-o', str(exe)])
                 subprocess.run([str(exe)], check=True)
 
 

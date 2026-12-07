@@ -1049,8 +1049,9 @@ int main(void) {
             # Bounded concat_len uses blen + 2 without allocating via cat/p16, and add uses '+' instead of fsa_rt_add
             self.assertIn('m->blen[0]', c_src)
             self.assertNotIn('fsa_rt_add(', c_src)
-            # Unbounded concat_len cannot prove <= byte_cap=32 statically so retains fsa_rt_cat to catch overflow
-            self.assertIn('fsa_rt_cat(', c_src)
+            # Unbounded concat_len folds to fsa_rt_len_cap without materializing fsa_rt_cat
+            self.assertIn('fsa_rt_len_cap(', c_src)
+            self.assertNotIn('fsa_rt_cat(', c_src)
             drv = root / 'drv.c'
             drv.write_text('''
 #include <assert.h>

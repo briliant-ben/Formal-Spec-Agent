@@ -486,6 +486,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         return f'{m_ptr}->bdata[{bi}]'
 
     byte_lits = {}
+    lit_bytes_by_sym = {}
     byte_lit_order = []
 
     def intern_byte_lit(vals):
@@ -497,19 +498,115 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         if key not in byte_lits:
             sym = f'{pfx}_lit_{len(byte_lit_order)}'
             byte_lits[key] = sym
+            lit_bytes_by_sym[sym] = key
             byte_lit_order.append((sym, key))
         return byte_lits[key]
 
+    _atom_pack_re = re.compile(r'^(?:[A-Za-z_]\w*(?:\.\w+|->\w+|\[\d+\])*|INT64_C\(-?\d+\)|-?\d+)$')
+    _lit_slice_re = re.compile(r'^fsa_slice_make\(([A-Za-z_]\w*),\s*(\d+)U\)$')
+
+    def _parse_rt_pack(s):
+        for w, fn in ((1, 'fsa_rt_p8(rt, '), (2, 'fsa_rt_p16(rt, '), (4, 'fsa_rt_p32(rt, ')):
+            if s.startswith(fn) and s.endswith(')'):
+                inner = s[len(fn):-1].strip()
+                depth = 0
+                ok = True
+                for ch in inner:
+                    if ch == '(':
+                        depth += 1
+                    elif ch == ')':
+                        depth -= 1
+                        if depth < 0:
+                            ok = False
+                            break
+                if ok and depth == 0:
+                    return (w, inner)
+        return None
+
+    def _be_byte_exprs(w, expr):
+        u = f'((uint64_t)({expr}))'
+        if w == 1:
+            return [f'(uint8_t)({u} & UINT64_C(0xFF))']
+        if w == 2:
+            return [
+                f'(uint8_t)(({u} >> 8) & UINT64_C(0xFF))',
+                f'(uint8_t)({u} & UINT64_C(0xFF))',
+            ]
+        return [
+            f'(uint8_t)(({u} >> 24) & UINT64_C(0xFF))',
+            f'(uint8_t)(({u} >> 16) & UINT64_C(0xFF))',
+            f'(uint8_t)(({u} >> 8) & UINT64_C(0xFF))',
+            f'(uint8_t)({u} & UINT64_C(0xFF))',
+        ]
+
+    def _pack_slice_args(strs):
+        parsed = []
+        for s in strs:
+            pk = _parse_rt_pack(s)
+            if pk is not None and byte_cap >= pk[0]:
+                w, inner = pk
+                if _atom_pack_re.match(inner):
+                    parsed.append(('pk_atom', w, inner, s))
+                else:
+                    parsed.append(('pk_expr', w, inner, s))
+                continue
+            lm = _lit_slice_re.match(s)
+            if lm is not None and lm.group(1) in lit_bytes_by_sym and int(lm.group(2)) <= 32:
+                parsed.append(('lit', int(lm.group(2)), lit_bytes_by_sym[lm.group(1)], s))
+                continue
+            parsed.append(('other', 0, None, s))
+
+        out = []
+        has_stack_lit = False
+        i = 0
+        n = len(parsed)
+        while i < n:
+            kind, w, payload, raw = parsed[i]
+            if kind in ('lit', 'pk_atom'):
+                run = []
+                run_bytes = 0
+                has_atom = False
+                while i < n and parsed[i][0] in ('lit', 'pk_atom') and run_bytes + parsed[i][1] <= 32:
+                    run.append(parsed[i])
+                    run_bytes += parsed[i][1]
+                    if parsed[i][0] == 'pk_atom':
+                        has_atom = True
+                    i += 1
+                if has_atom and run_bytes > 0:
+                    bexprs = []
+                    for rkind, rw, rpayload, _ in run:
+                        if rkind == 'lit':
+                            bexprs.extend(f'UINT8_C({b})' for b in rpayload)
+                        else:
+                            bexprs.extend(_be_byte_exprs(rw, rpayload))
+                    out.append(f'fsa_slice_make((const uint8_t[{run_bytes}]){{ {", ".join(bexprs)} }}, {run_bytes}U)')
+                    has_stack_lit = True
+                else:
+                    for _, _, _, rraw in run:
+                        out.append(rraw)
+                continue
+            if kind == 'pk_expr':
+                out.append(f'fsa_pk{w * 8}((uint8_t[{w}]){{0}}, {payload})')
+                has_stack_lit = True
+                i += 1
+                continue
+            out.append(raw)
+            i += 1
+        return out, has_stack_lit
+
     def _concat_c(strs):
-        if len(strs) == 1:
-            return strs[0]
-        if len(strs) == 2:
-            return f'fsa_rt_cat(rt, {strs[0]}, {strs[1]})'
-        if len(strs) == 3:
-            return f'fsa_rt_cat3(rt, {strs[0]}, {strs[1]}, {strs[2]})'
-        if len(strs) == 4:
-            return f'fsa_rt_cat4(rt, {strs[0]}, {strs[1]}, {strs[2]}, {strs[3]})'
-        return f'fsa_rt_catv(rt, (const fsa_slice_t[]){{ {", ".join(strs)} }}, {len(strs)}U)'
+        packed, has_stack = _pack_slice_args(strs)
+        if len(packed) == 1:
+            if has_stack:
+                return f'fsa_rt_catv(rt, (const fsa_slice_t[]){{ {packed[0]} }}, 1U)'
+            return packed[0]
+        if len(packed) == 2:
+            return f'fsa_rt_cat(rt, {packed[0]}, {packed[1]})'
+        if len(packed) == 3:
+            return f'fsa_rt_cat3(rt, {packed[0]}, {packed[1]}, {packed[2]})'
+        if len(packed) == 4:
+            return f'fsa_rt_cat4(rt, {packed[0]}, {packed[1]}, {packed[2]}, {packed[3]})'
+        return f'fsa_rt_catv(rt, (const fsa_slice_t[]){{ {", ".join(packed)} }}, {len(packed)}U)'
 
     def _is_error_free_val(node):
         if type(node) in (bool, int, str):
@@ -539,7 +636,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         return all(_is_error_free_val(a) for a in nargs)
 
     def _try_concat_len_parts(concat_node):
-        """If every leaf of `concat_node` is error-free and sum(max_len) <= byte_cap, return `(const_sum, dyn_leaves)`."""
+        """If every leaf of `concat_node` is error-free, return `(const_sum, dyn_leaves, needs_cap)`."""
         const_sum = 0
         max_sum = 0
         dyn_leaves = []
@@ -579,9 +676,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 dyn_leaves.append(('ast', lf))
             else:
                 return None
-            if max_sum > byte_cap:
-                return None
-        return (const_sum, dyn_leaves)
+        return (const_sum, dyn_leaves, max_sum > byte_cap)
 
     def exp_builder():
         counts = Counter()
@@ -655,7 +750,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             parts = _try_concat_len_parts(concat_node)
             if parts is None:
                 return None
-            const_sum, dyn_leaves = parts
+            const_sum, dyn_leaves, needs_cap = parts
             terms = []
             if const_sum or not dyn_leaves:
                 terms.append(integer(const_sum))
@@ -666,9 +761,8 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                     terms.append(f'((int64_t)({render_expr(payload, event)}).len)')
                 else:
                     terms.append(f'((int64_t)({render_expr(payload, event)}).len)')
-            if len(terms) == 1:
-                return terms[0]
-            return '(' + ' + '.join(terms) + ')'
+            total_c = terms[0] if len(terms) == 1 else '(' + ' + '.join(terms) + ')'
+            return f'fsa_rt_len_cap(rt, {total_c})' if needs_cap else total_c
 
         def concat_leaf_strs(leaves, event):
             # Merge adjacent static byte slices at emit time without mutating AST structure.
@@ -704,9 +798,10 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         def _csum_strs_c(strs):
             if not strs:
                 return 'fsa_rt_csum(rt, fsa_slice_make(NULL, 0U))'
-            if len(strs) == 1:
-                return f'fsa_rt_csum(rt, {strs[0]})'
-            return f'fsa_rt_csumv(rt, (const fsa_slice_t[]){{ {", ".join(strs)} }}, {len(strs)}U)'
+            packed, _ = _pack_slice_args(strs)
+            if len(packed) == 1:
+                return f'fsa_rt_csum(rt, {packed[0]})'
+            return f'fsa_rt_csumv(rt, (const fsa_slice_t[]){{ {", ".join(packed)} }}, {len(packed)}U)'
 
         def expand(e, event=None):
             if type(e) is bool:
@@ -971,6 +1066,8 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 return f'(!fsa_slice_eq({args_c[0]}, {args_c[1]}))'
             if op_tag == 'bytes_len':
                 return f'((int64_t)({args_c[0]}).len)'
+            if op_tag == 'len_cap':
+                return f'fsa_rt_len_cap(rt, {args_c[0]})'
             if op_tag == 'bytes_slice':
                 return f'fsa_rt_slice(rt, {args_c[0]}, {args_c[1]}, {args_c[2]})'
             if op_tag.startswith('pack_at_'):
@@ -993,9 +1090,10 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             if op_tag == 'bytes_internet_checksum16':
                 return f'fsa_rt_csum(rt, {args_c[0]})'
             if op_tag == 'csum_n':
-                if len(args_c) == 1:
-                    return f'fsa_rt_csum(rt, {args_c[0]})'
-                return f'fsa_rt_csumv(rt, (const fsa_slice_t[]){{ {", ".join(args_c)} }}, {len(args_c)}U)'
+                packed, _ = _pack_slice_args(args_c)
+                if len(packed) == 1:
+                    return f'fsa_rt_csum(rt, {packed[0]})'
+                return f'fsa_rt_csumv(rt, (const fsa_slice_t[]){{ {", ".join(packed)} }}, {len(packed)}U)'
             binary = {'eq': '==', 'ne': '!=', 'le': '<=', 'ge': '>=', 'and': '&&', 'or': '||'}
             if op_tag in binary:
                 return f'({args_c[0]} {binary[op_tag]} {args_c[1]})'
@@ -1083,7 +1181,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 if ast_to_helper(arg0, event) is None:
                     parts = _try_concat_len_parts(arg0)
                     if parts is not None:
-                        const_sum, dyn_leaves = parts
+                        const_sum, dyn_leaves, needs_cap = parts
                         term_nodes = []
                         if const_sum or not dyn_leaves:
                             term_nodes.append(('int64_t', 'leaf', (), integer(const_sum), 1, None, event))
@@ -1096,6 +1194,8 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                         cur = term_nodes[0]
                         for tn in term_nodes[1:]:
                             cur = ('int64_t', 'add_nf', (cur, tn), apply_strict_op('add_nf', [cur[3], tn[3]]), 1 + cur[4] + tn[4], None, event)
+                        if needs_cap:
+                            cur = ('int64_t', 'len_cap', (cur,), apply_strict_op('len_cap', [cur[3]]), 1 + cur[4], None, event)
                         return (cur[0], cur[1], cur[2], cur[3], cur[4], e, event)
             if op == 'add':
                 m32 = match_u32_t(e)
@@ -1744,7 +1844,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     c.append(f'int {pfx}_check_invariants(const {pfx}_machine_t *m) {{')
     c.append('    int err = FSA_OK;')
     c.append(f'    uint8_t scratch[{PFX}_STEP_SCRATCH_BYTES];')
-    c.append(f'    fsa_arena_t arena = {{ scratch, 0U, {PFX}_STEP_SCRATCH_BYTES }};')
+    c.append(f'    fsa_arena_t arena = fsa_arena_make(scratch, {PFX}_STEP_SCRATCH_BYTES);')
     c.append(f'    fsa_rt_ctx_t rt = {{ &arena, &err, {PFX}_BYTE_CAP, NULL }};')
     c.append('    if (!m) return -FSA_ERR_INVALID_ARG;')
     c.append(f'    if (!{pfx}_check_inv_err(m, &rt)) return err ? -err : -FSA_ERR_INVARIANT;')
@@ -1759,7 +1859,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     c.append('    int err = FSA_OK;')
     c.append('    if (!m) return -FSA_ERR_INVALID_ARG;')
     c.append('    memset(m, 0, sizeof(*m));')
-    c.append(f'    fsa_arena_t _init_arena = {{ NULL, 0U, 0U }};')
+    c.append(f'    fsa_arena_t _init_arena = fsa_arena_make(NULL, 0U);')
     c.append(f'    fsa_rt_ctx_t _init_rt = {{ &_init_arena, &err, {PFX}_BYTE_CAP, NULL }};')
     c.append('    const fsa_rt_ctx_t *rt = &_init_rt;')
     c.append('    (void)rt;')
@@ -2288,7 +2388,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             '    (void)count;',
             '    for (int i = 0; i < n; i++) {',
             '        uint16_t r = rlist[i];',
-            '        rt->arena->used = saved_used;',
+            '        fsa_arena_rewind(rt->arena, saved_used);',
             f'        if ({pfx}_eval_guard(m, ev, rt, (int){pfx}_rule_gidx[r])) {{',
             f'#if {PFX}_CHECK_CONFLICTS',
             '            *match = (int)r;',
@@ -2356,6 +2456,8 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             c.append('    int handled = 0;')
             c.append('    (void)count;')
             c.append('    uint32_t saved_used = rt->arena->used;')
+            c.append('    uint8_t saved_nr = rt->arena->no_retain;')
+            c.append('    rt->arena->no_retain = 1U;')
             c.append(f'#if {PFX}_GUARD_MEMO_COUNT > 0')
             c.append(f'    int64_t _gvals[{PFX}_GUARD_MEMO_COUNT];')
             c.append('    fsa_guard_memo_t _gm = { UINT32_C(0), _gvals };')
@@ -2402,6 +2504,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 c.append('    (void)0;')
                 c.append('done_scan:')
                 c.append('#endif')
+            c.append('    rt->arena->no_retain = saved_nr;')
             c.append('    if (*rt->err) return 0;')
             c.append(f'#if {PFX}_CHECK_CONFLICTS')
             c.append('    if (count != 1) { *rt->err = count ? FSA_ERR_CONFLICT : FSA_ERR_UNCOVERED; return 0; }')
@@ -2413,7 +2516,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             else:
                 c.append('    (void)expiring;')
             c.append('    if (last_rule_out) *last_rule_out = match;')
-            c.append('    rt->arena->used = saved_used;')
+            c.append('    fsa_arena_rewind(rt->arena, saved_used);')
             c.append(
                 f'    return {pfx}_run_action(m, ev, (int){pfx}_rule_aidx[match], (int){pfx}_rule_to_state[match], '
                 f'on_emit, ctx, rt);'
@@ -2454,8 +2557,12 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         c.append('        return 0;')
         c.append('    }')
         c.append('    m->now_ms = m->due[0];')
-        c.append('    rt->arena->used = 0U;')
-        c.append(f'    if (!{pfx}_fire(m, {pfx}_timer_events[0], zero_ev, 0, on_emit, ctx, last_rule_out, rt)) return -1;')
+        c.append('    {')
+        c.append('        uint32_t adv_saved = rt->arena->used;')
+        c.append(f'        int fired = {pfx}_fire(m, {pfx}_timer_events[0], zero_ev, 0, on_emit, ctx, last_rule_out, rt);')
+        c.append('        fsa_arena_rewind(rt->arena, adv_saved);')
+        c.append('        if (!fired) return -1;')
+        c.append('    }')
         c.append('    return 1;')
     else:
         c.append(f'    static const fsa_val_t zero_ev[{max(max_ef, 1)}] = {{0}};')
@@ -2469,8 +2576,12 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         c.append('        return 0;')
         c.append('    }')
         c.append('    m->now_ms = m->due[next];')
-        c.append('    rt->arena->used = 0U;')
-        c.append(f'    if (!{pfx}_fire(m, {pfx}_timer_events[next], zero_ev, next, on_emit, ctx, last_rule_out, rt)) return -1;')
+        c.append('    {')
+        c.append('        uint32_t adv_saved = rt->arena->used;')
+        c.append(f'        int fired = {pfx}_fire(m, {pfx}_timer_events[next], zero_ev, next, on_emit, ctx, last_rule_out, rt);')
+        c.append('        fsa_arena_rewind(rt->arena, adv_saved);')
+        c.append('        if (!fired) return -1;')
+        c.append('    }')
         c.append('    return 1;')
     c.append('}')
     c.append('')
@@ -2504,6 +2615,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     if events:
         c.append(f'    fsa_val_t ev_norm[{max(max_ef, 1)}];')
     c.append('    if (!m || !arena || !arena->buf) return -FSA_ERR_INVALID_ARG;')
+    c.append('    uint32_t entry_used = arena->used;')
     c.append(f'    fsa_rt_ctx_t rt = {{ arena, &err, {PFX}_BYTE_CAP, NULL }};')
     c.append(f'#if {PFX}_ATOMIC_ROLLBACK')
     c.append('    if (!saved_buf) return -FSA_ERR_INVALID_ARG;')
@@ -2563,8 +2675,14 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         c.append('            }')
         c.append('        }')
         c.append('    }')
-    c.append(f'    if (!{pfx}_advance(m, now_ms, on_emit, ctx, &rt)) goto fail;')
-    c.append('    arena->used = 0U;')
+    c.append('    {')
+    c.append('        uint8_t saved_nr = arena->no_retain;')
+    c.append('        arena->no_retain = 1U;')
+    c.append(f'        int adv_ok = {pfx}_advance(m, now_ms, on_emit, ctx, &rt);')
+    c.append('        arena->no_retain = saved_nr;')
+    c.append('        if (!adv_ok) goto fail;')
+    c.append('    }')
+    c.append('    fsa_arena_rewind(arena, entry_used);')
     if events:
         c.append('    if (event >= 0) {')
         c.append(f'        if (!{pfx}_fire(m, event, ev_norm, -1, on_emit, ctx, last_rule_out, &rt)) goto fail;')
@@ -2625,7 +2743,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         f'int {pfx}_step({pfx}_machine_t *m, int64_t now_ms, int event, '
         f'const fsa_val_t *args, int nargs, {pfx}_emit_fn on_emit, void *ctx, int *last_rule_out) {{',
         f'    uint8_t scratch[{PFX}_STEP_SCRATCH_BYTES];',
-        f'    fsa_arena_t arena = {{ scratch, 0U, {PFX}_STEP_SCRATCH_BYTES }};',
+        f'    fsa_arena_t arena = fsa_arena_make(scratch, {PFX}_STEP_SCRATCH_BYTES);',
         f'    return {pfx}_step_with_arena(m, now_ms, event, args, nargs, on_emit, ctx, &arena, last_rule_out);',
         '}',
         '',
@@ -2635,7 +2753,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         '',
         f'int {pfx}_tick_one({pfx}_machine_t *m, int64_t up_to_ms, {pfx}_emit_fn on_emit, void *ctx, int *last_rule_out) {{',
         f'    uint8_t scratch[{PFX}_STEP_SCRATCH_BYTES];',
-        f'    fsa_arena_t arena = {{ scratch, 0U, {PFX}_STEP_SCRATCH_BYTES }};',
+        f'    fsa_arena_t arena = fsa_arena_make(scratch, {PFX}_STEP_SCRATCH_BYTES);',
         f'#if {PFX}_ATOMIC_ROLLBACK',
         f'    {pfx}_machine_t saved_local;',
         f'    return {pfx}_tick_one_ws(m, up_to_ms, on_emit, ctx, &arena, &saved_local, last_rule_out);',

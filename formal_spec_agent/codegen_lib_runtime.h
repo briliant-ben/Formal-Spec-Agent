@@ -43,7 +43,18 @@ typedef struct {
     uint8_t *buf;
     uint32_t used;
     uint32_t cap;
+    uint8_t *hr_ptr;
+    uint16_t hr_len;
+    uint16_t hr_avail;
+    uint8_t no_retain;
 } fsa_arena_t;
+
+#ifndef FSA_CONCAT_HEADROOM
+#define FSA_CONCAT_HEADROOM 64U
+#endif
+#ifndef FSA_CONCAT_HEADROOM_MIN
+#define FSA_CONCAT_HEADROOM_MIN 20U
+#endif
 
 typedef struct {
     uint32_t valid;
@@ -153,6 +164,63 @@ static inline fsa_slice_t fsa_slice_make(const uint8_t *ptr, uint16_t len) {
     s.ptr = ptr;
     s.len = len;
     return s;
+}
+
+static inline int64_t fsa_rt_len_cap(const fsa_rt_ctx_t *rt, int64_t total) {
+    if (*rt->err) return 0;
+    if (total > (int64_t)rt->byte_cap) {
+        *rt->err = FSA_ERR_BYTE_CAP;
+        return 0;
+    }
+    return total;
+}
+
+static inline fsa_arena_t fsa_arena_make(uint8_t *buf, uint32_t cap) {
+    fsa_arena_t a;
+    a.buf = buf;
+    a.used = 0U;
+    a.cap = cap;
+    a.hr_ptr = NULL;
+    a.hr_len = 0U;
+    a.hr_avail = 0U;
+    a.no_retain = 0U;
+    return a;
+}
+
+static inline void fsa_arena_rewind(fsa_arena_t *arena, uint32_t to_used) {
+    if (arena->hr_ptr != NULL &&
+        (uintptr_t)arena->hr_ptr + (uintptr_t)arena->hr_len > (uintptr_t)arena->buf + (uintptr_t)to_used) {
+        arena->hr_ptr = NULL;
+        arena->hr_len = 0U;
+        arena->hr_avail = 0U;
+    }
+    arena->used = to_used;
+}
+
+static inline fsa_slice_t fsa_pk8(uint8_t b[1], int64_t n) {
+    b[0] = (uint8_t)((uint64_t)n & UINT64_C(0xFF));
+    return fsa_slice_make(b, 1U);
+}
+
+static inline fsa_slice_t fsa_pk16(uint8_t b[2], int64_t n) {
+    uint16_t v = (uint16_t)(uint64_t)n;
+    b[0] = (uint8_t)(v >> 8);
+    b[1] = (uint8_t)(v & 0xFFU);
+    return fsa_slice_make(b, 2U);
+}
+
+static inline fsa_slice_t fsa_pk32(uint8_t b[4], int64_t n) {
+    uint32_t v = (uint32_t)(uint64_t)n;
+    b[0] = (uint8_t)(v >> 24);
+    b[1] = (uint8_t)((v >> 16) & 0xFFU);
+    b[2] = (uint8_t)((v >> 8) & 0xFFU);
+    b[3] = (uint8_t)(v & 0xFFU);
+    return fsa_slice_make(b, 4U);
+}
+
+static inline uint32_t fsa_add_carry32(uint32_t acc, uint32_t w) {
+    uint32_t s = acc + w;
+    return s + (uint32_t)(s < acc);
 }
 
 #ifdef FSA_RUNTIME_SHARED
@@ -358,6 +426,58 @@ FSA_RT_DEF fsa_slice_t fsa_concatv(fsa_arena_t *arena, const fsa_slice_t *parts,
         total += (size_t)parts[i].len;
     }
     if (total == 0U) return empty;
+#ifndef FSA_STRICT
+    {
+        size_t last_idx = n;
+        while (last_idx > 0U && parts[last_idx - 1U].len == 0U) {
+            last_idx--;
+        }
+        if (last_idx >= 2U && arena && arena->buf && !arena->no_retain &&
+            arena->hr_ptr != NULL && arena->used <= arena->cap) {
+            fsa_slice_t last = parts[last_idx - 1U];
+            size_t prefix_len = total - (size_t)last.len;
+            if (last.ptr == (const uint8_t *)arena->hr_ptr &&
+                last.len == arena->hr_len &&
+                prefix_len > 0U &&
+                prefix_len <= (size_t)arena->hr_avail &&
+                (uintptr_t)arena->hr_ptr >= (uintptr_t)arena->buf + (uintptr_t)arena->hr_avail &&
+                (uintptr_t)arena->hr_ptr + (uintptr_t)arena->hr_len <= (uintptr_t)arena->buf + (uintptr_t)arena->used) {
+                uint8_t *dst = arena->hr_ptr - prefix_len;
+                size_t off = 0U;
+                for (size_t i = 0U; i + 1U < last_idx; i++) {
+                    if (parts[i].len) {
+                        memcpy(dst + off, parts[i].ptr, parts[i].len);
+                        off += (size_t)parts[i].len;
+                    }
+                }
+                arena->hr_ptr = dst;
+                arena->hr_len = (uint16_t)total;
+                arena->hr_avail = (uint16_t)(arena->hr_avail - (uint16_t)prefix_len);
+                return fsa_slice_make(dst, (uint16_t)total);
+            }
+        }
+        size_t hr = (arena && arena->buf && !arena->no_retain && arena->used <= arena->cap &&
+                     total >= (size_t)FSA_CONCAT_HEADROOM_MIN &&
+                     (size_t)(arena->cap - arena->used) >= total + (size_t)FSA_CONCAT_HEADROOM)
+            ? (size_t)FSA_CONCAT_HEADROOM : 0U;
+        uint8_t *raw = fsa_arena_alloc(arena, hr + total, err);
+        if (!raw) return empty;
+        uint8_t *p = raw + hr;
+        size_t off = 0U;
+        for (size_t i = 0U; i < n; i++) {
+            if (parts[i].len) {
+                memcpy(p + off, parts[i].ptr, parts[i].len);
+                off += (size_t)parts[i].len;
+            }
+        }
+        if (hr > 0U) {
+            arena->hr_ptr = p;
+            arena->hr_len = (uint16_t)total;
+            arena->hr_avail = (uint16_t)hr;
+        }
+        return fsa_slice_make(p, (uint16_t)total);
+    }
+#else
     uint8_t *p = fsa_arena_alloc(arena, total, err);
     if (!p) return empty;
     size_t off = 0U;
@@ -368,6 +488,7 @@ FSA_RT_DEF fsa_slice_t fsa_concatv(fsa_arena_t *arena, const fsa_slice_t *parts,
         }
     }
     return fsa_slice_make(p, (uint16_t)total);
+#endif
 }
 
 FSA_RT_DEF fsa_slice_t fsa_concat(fsa_arena_t *arena, fsa_slice_t a, fsa_slice_t b, uint16_t byte_cap, int *err) {
@@ -442,8 +563,24 @@ FSA_RT_DEF int64_t fsa_checksum16(fsa_slice_t a, uint16_t byte_cap, int *err) {
         if (alen >= 2U && ((((uintptr_t)p) & 2U) != 0U)) {
             uint16_t h;
             memcpy(&h, p, 2U);
-            acc += (uint32_t)h;
+            acc = fsa_add_carry32(acc, (uint32_t)h);
             i = 2U;
+        }
+        for (; i + 16U <= alen; i += 16U) {
+            uint32_t w0, w1, w2, w3;
+#if defined(__GNUC__) || defined(__clang__)
+            const uint8_t *q = (const uint8_t *)__builtin_assume_aligned(p + i, 4U);
+#else
+            const uint8_t *q = p + i;
+#endif
+            memcpy(&w0, q, 4U);
+            memcpy(&w1, q + 4U, 4U);
+            memcpy(&w2, q + 8U, 4U);
+            memcpy(&w3, q + 12U, 4U);
+            acc = fsa_add_carry32(acc, w0);
+            acc = fsa_add_carry32(acc, w1);
+            acc = fsa_add_carry32(acc, w2);
+            acc = fsa_add_carry32(acc, w3);
         }
         for (; i + 4U <= alen; i += 4U) {
             uint32_t w;
@@ -452,8 +589,9 @@ FSA_RT_DEF int64_t fsa_checksum16(fsa_slice_t a, uint16_t byte_cap, int *err) {
 #else
             memcpy(&w, p + i, 4U);
 #endif
-            acc += (w & UINT32_C(0xFFFF)) + (w >> 16);
+            acc = fsa_add_carry32(acc, w);
         }
+        acc = (acc & UINT32_C(0xFFFF)) + (acc >> 16);
     }
     for (; i + 1U < alen; i += 2U) {
         acc += (uint32_t)p[i] | ((uint32_t)p[i + 1U] << 8);
@@ -516,8 +654,24 @@ FSA_RT_DEF int64_t fsa_checksum16v(const fsa_slice_t *parts, size_t n, uint16_t 
             if (i + 2U <= slen && ((((uintptr_t)(p + i)) & 2U) != 0U)) {
                 uint16_t h;
                 memcpy(&h, p + i, 2U);
-                acc += (uint32_t)h;
+                acc = fsa_add_carry32(acc, (uint32_t)h);
                 i += 2U;
+            }
+            for (; i + 16U <= slen; i += 16U) {
+                uint32_t w0, w1, w2, w3;
+#if defined(__GNUC__) || defined(__clang__)
+                const uint8_t *q = (const uint8_t *)__builtin_assume_aligned(p + i, 4U);
+#else
+                const uint8_t *q = p + i;
+#endif
+                memcpy(&w0, q, 4U);
+                memcpy(&w1, q + 4U, 4U);
+                memcpy(&w2, q + 8U, 4U);
+                memcpy(&w3, q + 12U, 4U);
+                acc = fsa_add_carry32(acc, w0);
+                acc = fsa_add_carry32(acc, w1);
+                acc = fsa_add_carry32(acc, w2);
+                acc = fsa_add_carry32(acc, w3);
             }
             for (; i + 4U <= slen; i += 4U) {
                 uint32_t w;
@@ -526,8 +680,9 @@ FSA_RT_DEF int64_t fsa_checksum16v(const fsa_slice_t *parts, size_t n, uint16_t 
 #else
                 memcpy(&w, p + i, 4U);
 #endif
-                acc += (w & UINT32_C(0xFFFF)) + (w >> 16);
+                acc = fsa_add_carry32(acc, w);
             }
+            acc = (acc & UINT32_C(0xFFFF)) + (acc >> 16);
         }
         for (; i + 1U < slen; i += 2U) {
             acc += (uint32_t)p[i] | ((uint32_t)p[i + 1U] << 8);
@@ -759,8 +914,17 @@ FSA_RT_DEF void fsa_rt_pe_bytes(const fsa_rt_ctx_t *rt, fsa_val_t *dst, fsa_slic
     if ((size_t)bs.len > (size_t)rt->byte_cap) {
         if (!*rt->err) *rt->err = FSA_ERR_BYTE_CAP;
     } else if (has_cb) {
-        *dst = fsa_val_bytes(NULL, 0);
-        dst->bytes = fsa_arena_copy(rt->arena, bs, rt->byte_cap, rt->err);
+        if (bs.len == 0U) {
+            *dst = fsa_val_bytes(NULL, 0U);
+        } else if (bs.ptr != NULL && rt->arena != NULL && rt->arena->buf != NULL &&
+                   (uintptr_t)bs.ptr >= (uintptr_t)rt->arena->buf &&
+                   (size_t)((uintptr_t)bs.ptr - (uintptr_t)rt->arena->buf) <= (size_t)rt->arena->used &&
+                   (size_t)rt->arena->used - (size_t)((uintptr_t)bs.ptr - (uintptr_t)rt->arena->buf) >= (size_t)bs.len) {
+            *dst = fsa_val_bytes(bs.ptr, bs.len);
+        } else {
+            *dst = fsa_val_bytes(NULL, 0U);
+            dst->bytes = fsa_arena_copy(rt->arena, bs, rt->byte_cap, rt->err);
+        }
     }
 }
 
