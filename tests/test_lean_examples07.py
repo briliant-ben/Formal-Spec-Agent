@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from formal_spec_agent.lean_examples07 import verify
+from formal_spec_agent.lean_examples07 import verify, recheck
 from test_lean_locals07 import LEAN
 from test_locals07 import sample
 
@@ -27,7 +27,14 @@ class KernelExamples(unittest.TestCase):
             out = Path(tmp) / "kernel"
             report = verify(sample(), cases(), out)
             self.assertEqual(list(report["axioms"]), ["capture"])
+            pin = report["proof_input_sha256"]
+            self.assertEqual(recheck(sample(), cases(), out, Path(tmp)/"fresh", pin), report)
+            with self.assertRaisesRegex(ValueError, "pin mismatch"):
+                recheck(sample(), cases(), out, Path(tmp)/"other", "0" * 64)
             text = (out / "Examples.lean").read_text()
+            (out / "Examples.lean").write_text(text + " -- modified")
+            with self.assertRaisesRegex(ValueError, "Retained source differs"):
+                recheck(sample(), cases(), out, Path(tmp)/"other", pin)
             bad = text.replace(" == true) &&", " == false) &&", 1)
             self.assertNotEqual(text, bad)
             (out / "Wrong.lean").write_text(bad)

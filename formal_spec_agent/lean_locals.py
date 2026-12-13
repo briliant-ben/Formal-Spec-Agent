@@ -8,13 +8,25 @@ def action_source(model, rule_id):
     validate(model)
     if model["ir_version"] != "0.7":
         raise ValueError("Expected IR 0.7")
+    return _render(action_frames(model), rule_id)
+
+
+def action_sources(model):
+    validate(model)
+    if model["ir_version"] != "0.7":
+        raise ValueError("Expected IR 0.7")
     lowered = action_frames(model)
-    rule = next((r for r in lowered["transitions"] if r["id"] == rule_id), None)
+    for rule in lowered["transitions"]:
+        yield _render(lowered, rule["id"])
+
+
+def _render(model, rule_id):
+    rule = next((r for r in model["transitions"] if r["id"] == rule_id), None)
     if rule is None:
         raise ValueError("Unknown rule")
     # Only the pure expression vocabulary is shared with 0.6. The old
     # machine adapter must never receive the new instruction stream.
-    view = View(dict(lowered, ir_version="0.6", transitions=[]))
+    view = View(dict(model, ir_version="0.6", transitions=[]))
     timers = list(model["timers"])
     messages = list(model["messages"])
 

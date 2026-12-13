@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sys
 
+from . import evidence
 from protocol_lab.codegen import (
     KINDS,
     Unsupported,
@@ -3417,7 +3418,7 @@ def generate_lib(model_file, out, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_C
     out = Path(out).resolve()
     if out.exists():
         raise ValueError('Fresh output directory required')
-    paths = model_files(model_file) + [HERE / 'codegen_lib.py', HERE / 'codegen_lib_runtime.h']
+    paths = model_files(model_file) + [evidence.ROOT / n for n in evidence.NATIVE]
     inputs = {str(p): _sha256(p) for p in paths}
     m = load(model_file)
     h_text, c_text, meta = render(
@@ -3436,6 +3437,12 @@ def generate_lib(model_file, out, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_C
         'schema': 'fsa-codegen-lib-v1',
         'model_file': str(model_file),
         'model_semantic_sha256': model_hash(m),
+        'model_ordered_sha256': evidence.ordered_hash(m),
+        'generation_input_sha256': evidence.identity('fsa-lib-inputs-v1', {
+            'ordered_model': evidence.ordered_hash(m),
+            'dependencies': {n: inputs[str(evidence.ROOT / n)] for n in evidence.NATIVE},
+            'options': [prefix, byte_cap, arena_cap, fast_dispatch, debug_names, byte_var_caps, config_header],
+        }),
         'inputs': inputs,
         'outputs': {
             'fsa_lib_runtime.h': _sha256(out / 'fsa_lib_runtime.h'),

@@ -8,8 +8,8 @@ import subprocess
 import sys
 
 from protocol_lab.ir import load, validate
-from . import lean_backend as gate
-from .lean_locals import action_source
+from . import lean_backend as gate, evidence
+from .lean_locals import action_sources
 from .lean_machine import packed
 from .lean_typed import KINDS, View
 from .semantic import Session, digest
@@ -32,8 +32,8 @@ def generate(model, cases):
     lines = ["import MachineObserve", "import LocalActions", "set_option maxRecDepth 16384",
              "set_option maxHeartbeats 4000000", "open FormalSpecAgent.TypedMachine",
              "open FormalSpecAgent.MachineObserve FormalSpecAgent.LocalActions"]
-    for i, rule in enumerate(rules):
-        body = action_source(model, rule["id"]).split("namespace Approved", 1)[1]
+    for i, source in enumerate(action_sources(model)):
+        body = source.split("namespace Approved", 1)[1]
         lines.append(f"namespace Action{i}" + body.rsplit("end Approved", 1)[0] + f"end Action{i}")
     lines.extend([view.source().split("namespace Approved", 1)[1],
                   f"def schema07 : List (FormalSpecAgent.TypedIR.Kind × Nat) := [{slots}]"])
@@ -79,7 +79,6 @@ def generate(model, cases):
 
 
 def verify(model, cases, out):
-    source = generate(model, cases)
     out = Path(out).resolve()
     out.mkdir()
     lean = os.environ.get("FSA_LEAN") or shutil.which("lean")
@@ -89,6 +88,12 @@ def verify(model, cases, out):
     if not version.startswith("Lean (version 4.35.0,"):
         raise ValueError(version)
     env = dict(PATH=os.defpath, LEAN_PATH=str(out), LANG="C.UTF-8")
+    flags = ("-o",)
+    baseline = evidence.dependencies(evidence.PROOF)
+    source = generate(model, cases)
+    inputs = evidence.proof_inputs(model, cases, lean, version, MODULES, source, flags)
+    if baseline != inputs["adapters"]:
+        raise ValueError("Adapter changed during lowering")
     hashes = {}
     for name in (*MODULES, "Examples"):
         path = out / (name + ".lean")
@@ -97,16 +102,39 @@ def verify(model, cases, out):
         else:
             shutil.copyfile(gate.HERE / "lean" / path.name, path)
         hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
-        result = subprocess.run([lean, "-o", name + ".olean", path.name], env=env, cwd=out,
+        result = subprocess.run([lean, *flags, name + ".olean", path.name], env=env, cwd=out,
                                 capture_output=True, text=True, timeout=240)
         (out / (name + ".log")).write_text(result.stdout + result.stderr)
         if result.returncode or "sorry" in result.stdout:
             raise ValueError(f"Lean rejected {path}")
+    expected = {m: inputs["modules"]["formal_spec_agent/lean/" + m + ".lean"] for m in MODULES}
+    expected["Examples"] = inputs["generated"]
+    if (hashes != expected or any(evidence.file_hash(out / (m + ".lean")) != h for m, h in expected.items())
+            or inputs != evidence.proof_inputs(model, cases, lean, version, MODULES, source, flags)):
+        raise ValueError("Proof inputs changed during Lean check")
+    if len({case["id"] for case in cases}) != len(cases):
+        raise ValueError("Duplicate case IDs")
     audit = {case["id"]: gate.read_axioms(result.stdout, f"example{i}") for i, case in enumerate(cases)}
     report = dict(scope="finite single dispatch", revision=digest(model), cases=digest(cases),
-                  lean=version, sources=hashes, axioms=audit)
+                  lean=version, sources=hashes, axioms=audit, inputs=inputs,
+                  proof_input_sha256=evidence.proof_hash(inputs))
     (out / "report.json").write_text(json.dumps(report, indent=2))
     return report
+
+
+def recheck(model, cases, previous, fresh, expected_hash):
+    """Require an independently retained pin and re-run the kernel in a fresh directory."""
+    previous = Path(previous)
+    old = json.loads((previous / "report.json").read_text())
+    if old["proof_input_sha256"] != expected_hash or evidence.proof_hash(old["inputs"]) != expected_hash:
+        raise ValueError("Evidence pin mismatch")
+    for module in (*MODULES, "Examples"):
+        if evidence.file_hash(previous / (module + ".lean")) != old["sources"][module]:
+            raise ValueError("Retained source differs: " + module)
+    current = verify(model, cases, fresh)
+    if current != old:
+        raise ValueError("Fresh proof differs from retained evidence")
+    return current
 
 
 if __name__ == "__main__":
