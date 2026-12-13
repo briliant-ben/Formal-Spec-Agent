@@ -4,9 +4,10 @@ import json
 from pathlib import Path
 
 from protocol_lab import codegen
+from protocol_lab.typed_dag import compile_graph
 from protocol_lab.ir import Machine, load, validate
 from . import codegen_lib, lean_timed07, lean_examples07, lean_timed_contracts
-from .lean_locals import action_sources
+from .lean_locals import GraphView, action_sources
 from .lean_machine import MachineView
 from .lean_typed import View
 from .lean_typed_efsm import TypedEfsmView
@@ -25,13 +26,15 @@ def inspect_model(model, cases=None):
             row.update(status="rejected", reason=str(exc))
         rows[name] = row
 
+    probe("typed-dag", "compile typed expression roots", lambda: compile_graph(model))
     probe("python", "initialization and invariant checks", lambda: Machine(model))
     probe("python-i64", "initialization and invariant checks", lambda: Machine(model, checked_i64=True),
           "checked-i64")
     probe("c99-library", "render with default strict settings", lambda: codegen_lib.render(model),
           "signed-i64 with resource limits")
     probe("native-line", "line interface admission", lambda: codegen.admit(model), "signed-i64")
-    probe("lean-expressions", "build typed expression view", lambda: View(model).build())
+    expression_view = GraphView.from_model if model["ir_version"] == "0.6" else View
+    probe("lean-expressions", "build typed expression view", lambda: expression_view(model).build())
     probe("lean-machine", "generate scheduled microsteps", lambda: MachineView(model).source())
     probe("lean-contracts", "generate timer-free typed contracts", lambda: TypedEfsmView(model).source())
     probe("lean-timed", "generate scheduler obligations", lambda: lean_timed_contracts.render(model))

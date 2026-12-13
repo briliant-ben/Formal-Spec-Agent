@@ -7,7 +7,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 COMMON = ("protocol_lab/ir.py", "protocol_lab/action_frames.py", "protocol_lab/json_dag.py",
-          "protocol_lab/model_identity.py", "formal_spec_agent/evidence.py")
+          "protocol_lab/model_identity.py", "protocol_lab/typed_dag.py", "formal_spec_agent/evidence.py")
 NATIVE = COMMON + ("formal_spec_agent/codegen_lib.py", "formal_spec_agent/codegen_lib_runtime.h",
                    "protocol_lab/codegen/__init__.py")
 PROOF = COMMON + tuple("formal_spec_agent/" + name for name in (

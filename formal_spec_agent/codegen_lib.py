@@ -17,8 +17,8 @@ from protocol_lab.codegen import (
     integer,
     string_literals,
 )
-from protocol_lab.action_frames import action_frames
-from protocol_lab.ir import infer, load, model_files
+from protocol_lab.typed_dag import _project
+from protocol_lab.ir import infer as ir_infer, load, model_files
 from protocol_lab.model_identity import model_hash
 
 HERE = Path(__file__).resolve().parent
@@ -405,7 +405,10 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     """Render `(header_text, source_text, metadata)` for an admitted Protocol IR model."""
     admit(model, allow_locals=True)
     public_events = model['events']
-    model = action_frames(model)
+    infer = ir_infer
+    if model["ir_version"] in ("0.6", "0.7"):
+        projection = _project(model, separate_roots=True)
+        model, infer = projection.model, projection.kind
     if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', prefix):
         raise Unsupported(f'Invalid C symbol prefix: {prefix}')
     if config_header is not None:

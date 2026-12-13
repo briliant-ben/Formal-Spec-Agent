@@ -4,11 +4,12 @@ import json
 from pathlib import Path
 
 from protocol_lab.ir import load, validate
+from protocol_lab.typed_dag import _project
 from .lean_backend import number
 from .lean_batch import BatchView, MODULES as BATCH_MODULES
 from .lean_examples07 import _verify, _recheck
-from .lean_locals import action_sources
-from .lean_typed import KINDS, View
+from .lean_locals import GraphView, instructions
+from .lean_typed import KINDS
 from .semantic import Session
 
 MODULES = (*BATCH_MODULES, "LocalActions", "Timed07")
@@ -31,29 +32,28 @@ class TimedView(BatchView):
         self.messages = list(model["messages"])
         self.timers = sorted(model["timers"])
         # Share only the old expression vocabulary, never its action translation.
-        self.v = View(dict(model, ir_version="0.6", transitions=[]))
+        self.projection = _project(model)
+        self.v = GraphView(self.projection)
         self.v.timers = self.timers
 
     def program(self):
         lines = ["import Timed07", "set_option maxRecDepth 16384", "set_option maxHeartbeats 8000000",
                  "open FormalSpecAgent FormalSpecAgent.TypedMachine FormalSpecAgent.Timed07"]
         rules, code = [], []
-        for i, source in enumerate(action_sources(self.m)):
-            body = source.split("namespace Approved", 1)[1].rsplit("end Approved", 1)[0]
-            lines.append(f"namespace Action{i}" + body + f"end Action{i}")
-            code.append(f"Action{i}.code")
-            r = self.m["transitions"][i]
+        lowered = self.projection.model
+        for i, r in enumerate(lowered["transitions"]):
+            code.append("[" + instructions(lowered, r, self.v) + "]")
             guard = self.v.expr(r["guard"], r["event"])
             rules.append(f'{{ id := {i}, source := {self.v.states.index(r["from"])}, '
                          f'target := {self.v.states.index(r["to"])}, event := {self.events.index(r["event"])}, '
                          f'guard := e{guard}, actions := [] }}')
-        inv = ", ".join("e" + str(self.v.expr(x["assert"])) for x in self.m["invariants"])
+        inv = ", ".join("e" + str(self.v.expr(x["assert"])) for x in lowered["invariants"])
         events = self.m["events"]
         ext = [i for i, name in enumerate(self.events) if events[name]["origin"] != "timer"]
         timers = lookup((self.events.index(self.m["timers"][t]["event"]) for t in self.timers), "0")
         schemas = lookup(slots(events[name]["fields"].values()) for name in self.events)
         values = slots(x["type"] for x in self.m["variables"].values())
-        lines.extend([self.v.source().split("namespace Approved", 1)[1],
+        lines.extend(["open FormalSpecAgent.LocalActions", self.v.source().split("namespace Approved", 1)[1],
                       f"def schema : Schema := {values}",
                       f"def eventSchemas (n : Nat) : Schema := {schemas}",
                       "def program : Program := {",

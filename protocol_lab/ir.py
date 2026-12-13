@@ -113,12 +113,17 @@ def infer(expr, model, event=None, bindings=None):
     require(set(expr) == {"op", "args"} and type(expr["args"]) is list,
             "Unsupported expression shape")
     op, args = expr["op"], expr["args"]
+    types = [infer(x, model, event, bindings) for x in args]
+    return infer_operator(op, args, types, model)
+
+
+def infer_operator(op, args, types, model):
+    """Check a node given its already checked children."""
     require(op not in WIRE_OPS or model.get("ir_version") in ("0.4","0.5","0.6","0.7"), "Wire arithmetic requires IR 0.4/0.5/0.6")
     require(op not in READ_OPS or model.get("ir_version") in ("0.5","0.6","0.7"), "Byte access requires IR 0.5/0.6")
     require(op not in WORD32_OPS or model.get("ir_version") in ("0.6", "0.7"), "Word32 packing requires IR 0.6")
     require(op not in DATA_OPS or model.get("ir_version") in DATA_VERSIONS, "Data operators require IR 0.2")
     require(op not in RAT_OPS or model.get("ir_version") == "0.3", "Rational operators require IR 0.3")
-    types = [infer(x, model, event, bindings) for x in args]
     if op == "rat_scale":
         require(len(args) == 2 and type(args[1]) is dict and set(args[1]) == {"rat"}, "Rational scale requires a literal coefficient")
     if op == "ite":
@@ -198,15 +203,20 @@ def evaluate(expr, machine, event=None, bindings=None):
     if "timer_active" in expr:
         return expr["timer_active"] in machine.timers
     op, operands = expr["op"], expr["args"]
+    return evaluate_operator(op, operands, machine, lambda x: evaluate(x, machine, event, bindings))
+
+
+def evaluate_operator(op, operands, machine, visit):
+    """Evaluate a tree or DAG operation with the same lazy operand selection."""
     if op in ("ite", "and", "or", "implies"):
-        test = evaluate(operands[0], machine, event, bindings)
+        test = visit(operands[0])
         if op == "and" and not test:
             return False
         if (op == "or" and test) or (op == "implies" and not test):
             return True
         selected = 2 if op == "ite" and not test else 1
-        return evaluate(operands[selected], machine, event, bindings)
-    args = [evaluate(x, machine, event, bindings) for x in operands]
+        return visit(operands[selected])
+    args = [visit(x) for x in operands]
     result = {
         "rat_from_int": lambda a: {"n": a, "d": 1},
         "rat_add": lambda a, b: rational_value(fraction(a) + fraction(b)),
