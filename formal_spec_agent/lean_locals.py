@@ -27,7 +27,8 @@ def _render(model, rule_id):
     # Only the pure expression vocabulary is shared with 0.6. The old
     # machine adapter must never receive the new instruction stream.
     view = View(dict(model, ir_version="0.6", transitions=[]))
-    timers = list(model["timers"])
+    timers = sorted(model["timers"])
+    view.timers = timers
     messages = list(model["messages"])
 
     def expr(value):

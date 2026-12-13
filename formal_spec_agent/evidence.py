@@ -12,7 +12,7 @@ NATIVE = COMMON + ("formal_spec_agent/codegen_lib.py", "formal_spec_agent/codege
                    "protocol_lab/codegen/__init__.py")
 PROOF = COMMON + tuple("formal_spec_agent/" + name for name in (
     "lean_backend.py", "lean_typed.py", "lean_machine.py", "lean_locals.py",
-    "lean_examples07.py", "semantic.py", "lean/lean-toolchain"))
+    "lean_examples07.py", "lean_timed07.py", "lean_batch.py", "semantic.py", "lean/lean-toolchain"))
 
 
 def file_hash(path):

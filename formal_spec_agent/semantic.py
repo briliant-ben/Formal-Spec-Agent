@@ -5,7 +5,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
-from protocol_lab.ir import Machine, ModelError, load, validate
+from protocol_lab.ir import Conflict, Uncovered, Machine, ModelError, load, validate
 from protocol_lab.json_dag import compact, encode
 
 
@@ -47,6 +47,20 @@ def _snapshot(m):
     return dict(m.snapshot(), now_ms=m.now_ms)
 
 
+def _fault(error):
+    if isinstance(error, Conflict):
+        return "conflict"
+    if isinstance(error, Uncovered):
+        return "uncovered"
+    if str(error).startswith("Invariant failed: "):
+        return "invariant"
+    return {"Timer duration must be positive": "badDelay",
+            "No active timer": "noTimer",
+            "Timer events cannot be injected": "timerInjection",
+            "Must fire the next timer at its exact deadline": "time",
+            "Time must be monotonic integer milliseconds": "time"}.get(str(error))
+
+
 def _check_case(model, case):
     m = Machine(model)
     if compact_sorted(_snapshot(m)) != compact_sorted(case["initial"]) or not case["steps"]:
@@ -72,8 +86,14 @@ def _check_case(model, case):
                                   after=dict(row["after"], now_ms=row["time_ms"]), emitted=row["emitted"]))
             actual = dict(status="ok", after=_snapshot(m), trace=trace)
         except ModelError as error:
-            actual = dict(status="error", error=str(error), after=_snapshot(m))
-        if actual["status"] != "ok" or compact_sorted(actual) != compact_sorted(expected):
+            fault = _fault(error)
+            if not fault or _snapshot(m) != before or len(m.trace) != start:
+                return hits, contexts, dict(case=case["id"], index=index, before=before,
+                                            expected=expected, actual=dict(error=str(error), after=_snapshot(m)))
+            actual = dict(status="error", fault=fault)
+            if actual != expected:
+                actual.update(error=str(error), after=_snapshot(m))
+        if compact_sorted(actual) != compact_sorted(expected):
             return hits, contexts, dict(case=case["id"], index=index, before=before,
                                         command={k: v for k, v in step.items() if k != "expected"},
                                         expected=expected, actual=actual)
@@ -145,9 +165,14 @@ class Session:
                                            if reads(i["assert"]) & changed],
                       proof_status="requires_fresh_verification", checked=[], reused=[])
         updated = {}
+        covered = False
         for name, (hits, contexts) in self._index.items():
             # Changing a guard can enable a previously unselected sibling.
-            if (context in contexts if key == "guard" else rid in hits):
+            # Failed batches discard partial traces, so their dependencies are unknown.
+            failed = any(s["expected"]["status"] == "error" for s in self._cases[name]["steps"])
+            relevant = context in contexts if key == "guard" else rid in hits
+            covered |= relevant
+            if failed or relevant:
                 report["checked"].append(name)
                 new_hits, new_contexts, failure = _check_case(candidate, self._cases[name])
                 if failure:
@@ -155,10 +180,10 @@ class Session:
                 updated[name] = (new_hits, new_contexts)
             else:
                 report["reused"].append(name)
-        if not updated:
+        if not covered:
             return dict(report, status="uncovered")
         if lean_out is not None:
-            from .lean_examples07 import verify
+            from .lean_timed07 import verify
             checked = verify(candidate, [self._cases[n] for n in updated], lean_out)
             report["proof_status"] = "affected_finite_examples_checked"
             report["kernel_checked"] = list(checked["axioms"])

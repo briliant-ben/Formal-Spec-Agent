@@ -1,0 +1,428 @@
+[
+  {
+    "id": "retry",
+    "initial": {
+      "now_ms": 0,
+      "state": "S",
+      "variables": {
+        "buf": [
+          7,
+          8
+        ],
+        "n": 3
+      },
+      "timers": {}
+    },
+    "steps": [
+      {
+        "kind": "dispatch",
+        "at_ms": 0,
+        "expected": {
+          "status": "ok",
+          "trace": [
+            {
+              "rule": "start",
+              "event": {
+                "name": "start",
+                "fields": {}
+              },
+              "after": {
+                "now_ms": 0,
+                "state": "Ready",
+                "variables": {
+                  "buf": [
+                    7,
+                    8
+                  ],
+                  "n": 3
+                },
+                "timers": {
+                  "z": 5,
+                  "a": 5
+                }
+              },
+              "at_ms": 0,
+              "emitted": []
+            }
+          ],
+          "after": {
+            "now_ms": 0,
+            "state": "Ready",
+            "variables": {
+              "buf": [
+                7,
+                8
+              ],
+              "n": 3
+            },
+            "timers": {
+              "z": 5,
+              "a": 5
+            }
+          }
+        },
+        "event": "start",
+        "fields": {}
+      },
+      {
+        "kind": "dispatch",
+        "at_ms": 5,
+        "expected": {
+          "status": "error",
+          "fault": "invariant"
+        },
+        "event": "go",
+        "fields": {
+          "$local0": 8
+        }
+      },
+      {
+        "kind": "dispatch",
+        "at_ms": 5,
+        "expected": {
+          "status": "ok",
+          "trace": [
+            {
+              "rule": "expireA",
+              "event": {
+                "name": "expireA",
+                "fields": {}
+              },
+              "after": {
+                "now_ms": 5,
+                "state": "Ready",
+                "variables": {
+                  "buf": [
+                    1
+                  ],
+                  "n": 3
+                },
+                "timers": {
+                  "z": 5
+                }
+              },
+              "at_ms": 5,
+              "emitted": [
+                {
+                  "message": "out",
+                  "fields": {
+                    "n": 1,
+                    "data": [
+                      7,
+                      8
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "rule": "expireZ",
+              "event": {
+                "name": "expireZ",
+                "fields": {}
+              },
+              "after": {
+                "now_ms": 5,
+                "state": "Ready",
+                "variables": {
+                  "buf": [
+                    2
+                  ],
+                  "n": 3
+                },
+                "timers": {}
+              },
+              "at_ms": 5,
+              "emitted": [
+                {
+                  "message": "out",
+                  "fields": {
+                    "n": 2,
+                    "data": [
+                      1
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "rule": "go",
+              "event": {
+                "name": "go",
+                "fields": {
+                  "$local0": 5
+                }
+              },
+              "after": {
+                "now_ms": 5,
+                "state": "S",
+                "variables": {
+                  "buf": [
+                    9
+                  ],
+                  "n": 8
+                },
+                "timers": {}
+              },
+              "at_ms": 5,
+              "emitted": [
+                {
+                  "message": "out",
+                  "fields": {
+                    "n": 8,
+                    "data": [
+                      2
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "after": {
+            "now_ms": 5,
+            "state": "S",
+            "variables": {
+              "buf": [
+                9
+              ],
+              "n": 8
+            },
+            "timers": {}
+          }
+        },
+        "event": "go",
+        "fields": {
+          "$local0": 5
+        }
+      }
+    ]
+  },
+  {
+    "id": "single",
+    "initial": {
+      "now_ms": 0,
+      "state": "S",
+      "variables": {
+        "buf": [
+          7,
+          8
+        ],
+        "n": 3
+      },
+      "timers": {}
+    },
+    "steps": [
+      {
+        "kind": "timer",
+        "at_ms": 0,
+        "expected": {
+          "status": "error",
+          "fault": "noTimer"
+        }
+      },
+      {
+        "kind": "dispatch",
+        "at_ms": 0,
+        "expected": {
+          "status": "error",
+          "fault": "timerInjection"
+        },
+        "event": "expireA",
+        "fields": {}
+      },
+      {
+        "kind": "dispatch",
+        "at_ms": 0,
+        "expected": {
+          "status": "error",
+          "fault": "uncovered"
+        },
+        "event": "go",
+        "fields": {
+          "$local0": 5
+        }
+      },
+      {
+        "kind": "dispatch",
+        "at_ms": 0,
+        "expected": {
+          "status": "ok",
+          "trace": [
+            {
+              "rule": "start",
+              "event": {
+                "name": "start",
+                "fields": {}
+              },
+              "after": {
+                "now_ms": 0,
+                "state": "Ready",
+                "variables": {
+                  "buf": [
+                    7,
+                    8
+                  ],
+                  "n": 3
+                },
+                "timers": {
+                  "z": 5,
+                  "a": 5
+                }
+              },
+              "at_ms": 0,
+              "emitted": []
+            }
+          ],
+          "after": {
+            "now_ms": 0,
+            "state": "Ready",
+            "variables": {
+              "buf": [
+                7,
+                8
+              ],
+              "n": 3
+            },
+            "timers": {
+              "z": 5,
+              "a": 5
+            }
+          }
+        },
+        "event": "start",
+        "fields": {}
+      },
+      {
+        "kind": "dispatch",
+        "at_ms": 0,
+        "expected": {
+          "status": "error",
+          "fault": "badDelay"
+        },
+        "event": "bad",
+        "fields": {}
+      },
+      {
+        "kind": "timer",
+        "at_ms": 4,
+        "expected": {
+          "status": "error",
+          "fault": "time"
+        }
+      },
+      {
+        "kind": "timer",
+        "at_ms": 5,
+        "expected": {
+          "status": "ok",
+          "trace": [
+            {
+              "rule": "expireA",
+              "event": {
+                "name": "expireA",
+                "fields": {}
+              },
+              "after": {
+                "now_ms": 5,
+                "state": "Ready",
+                "variables": {
+                  "buf": [
+                    1
+                  ],
+                  "n": 3
+                },
+                "timers": {
+                  "z": 5
+                }
+              },
+              "at_ms": 5,
+              "emitted": [
+                {
+                  "message": "out",
+                  "fields": {
+                    "n": 1,
+                    "data": [
+                      7,
+                      8
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "after": {
+            "now_ms": 5,
+            "state": "Ready",
+            "variables": {
+              "buf": [
+                1
+              ],
+              "n": 3
+            },
+            "timers": {
+              "z": 5
+            }
+          }
+        }
+      },
+      {
+        "kind": "tick",
+        "at_ms": 5,
+        "expected": {
+          "status": "ok",
+          "trace": [
+            {
+              "rule": "expireZ",
+              "event": {
+                "name": "expireZ",
+                "fields": {}
+              },
+              "after": {
+                "now_ms": 5,
+                "state": "Ready",
+                "variables": {
+                  "buf": [
+                    2
+                  ],
+                  "n": 3
+                },
+                "timers": {}
+              },
+              "at_ms": 5,
+              "emitted": [
+                {
+                  "message": "out",
+                  "fields": {
+                    "n": 2,
+                    "data": [
+                      1
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "after": {
+            "now_ms": 5,
+            "state": "Ready",
+            "variables": {
+              "buf": [
+                2
+              ],
+              "n": 3
+            },
+            "timers": {}
+          }
+        }
+      },
+      {
+        "kind": "tick",
+        "at_ms": 4,
+        "expected": {
+          "status": "error",
+          "fault": "time"
+        }
+      }
+    ]
+  }
+]

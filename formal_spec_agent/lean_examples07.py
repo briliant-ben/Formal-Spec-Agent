@@ -79,6 +79,10 @@ def generate(model, cases):
 
 
 def verify(model, cases, out):
+    return _verify(model, cases, out, MODULES, generate, "finite single dispatch")
+
+
+def _verify(model, cases, out, modules, render, scope, extra=()):
     out = Path(out).resolve()
     out.mkdir()
     lean = os.environ.get("FSA_LEAN") or shutil.which("lean")
@@ -90,12 +94,12 @@ def verify(model, cases, out):
     env = dict(PATH=os.defpath, LEAN_PATH=str(out), LANG="C.UTF-8")
     flags = ("-o",)
     baseline = evidence.dependencies(evidence.PROOF)
-    source = generate(model, cases)
-    inputs = evidence.proof_inputs(model, cases, lean, version, MODULES, source, flags)
+    source = render(model, cases)
+    inputs = evidence.proof_inputs(model, cases, lean, version, modules, source, flags)
     if baseline != inputs["adapters"]:
         raise ValueError("Adapter changed during lowering")
     hashes = {}
-    for name in (*MODULES, "Examples"):
+    for name in (*modules, "Examples"):
         path = out / (name + ".lean")
         if name == "Examples":
             path.write_text(source)
@@ -107,28 +111,34 @@ def verify(model, cases, out):
         (out / (name + ".log")).write_text(result.stdout + result.stderr)
         if result.returncode or "sorry" in result.stdout:
             raise ValueError(f"Lean rejected {path}")
-    expected = {m: inputs["modules"]["formal_spec_agent/lean/" + m + ".lean"] for m in MODULES}
+    expected = {m: inputs["modules"]["formal_spec_agent/lean/" + m + ".lean"] for m in modules}
     expected["Examples"] = inputs["generated"]
     if (hashes != expected or any(evidence.file_hash(out / (m + ".lean")) != h for m, h in expected.items())
-            or inputs != evidence.proof_inputs(model, cases, lean, version, MODULES, source, flags)):
+            or inputs != evidence.proof_inputs(model, cases, lean, version, modules, source, flags)):
         raise ValueError("Proof inputs changed during Lean check")
     if len({case["id"] for case in cases}) != len(cases):
         raise ValueError("Duplicate case IDs")
     audit = {case["id"]: gate.read_axioms(result.stdout, f"example{i}") for i, case in enumerate(cases)}
-    report = dict(scope="finite single dispatch", revision=digest(model), cases=digest(cases),
+    report = dict(scope=scope, revision=digest(model), cases=digest(cases),
                   lean=version, sources=hashes, axioms=audit, inputs=inputs,
                   proof_input_sha256=evidence.proof_hash(inputs))
+    if extra:
+        report["theorems"] = {name: gate.read_axioms(result.stdout, name) for name in extra}
     (out / "report.json").write_text(json.dumps(report, indent=2))
     return report
 
 
 def recheck(model, cases, previous, fresh, expected_hash):
     """Require an independently retained pin and re-run the kernel in a fresh directory."""
+    return _recheck(model, cases, previous, fresh, expected_hash, MODULES, verify)
+
+
+def _recheck(model, cases, previous, fresh, expected_hash, modules, verify):
     previous = Path(previous)
     old = json.loads((previous / "report.json").read_text())
     if old["proof_input_sha256"] != expected_hash or evidence.proof_hash(old["inputs"]) != expected_hash:
         raise ValueError("Evidence pin mismatch")
-    for module in (*MODULES, "Examples"):
+    for module in (*modules, "Examples"):
         if evidence.file_hash(previous / (module + ".lean")) != old["sources"][module]:
             raise ValueError("Retained source differs: " + module)
     current = verify(model, cases, fresh)

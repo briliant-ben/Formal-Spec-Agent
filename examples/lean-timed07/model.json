@@ -1,0 +1,312 @@
+{
+  "ir_version": "0.7",
+  "protocol": "capture",
+  "semantics": "flat-efsm-atomic-ordered-v1",
+  "scope": {
+    "terminal_states": [],
+    "excluded": []
+  },
+  "states": [
+    "S",
+    "Ready"
+  ],
+  "initial_state": "S",
+  "requirements": {
+    "R": {
+      "source": "fixture",
+      "interpretation": "Capture old values"
+    }
+  },
+  "variables": {
+    "n": {
+      "type": "int",
+      "initial": 3
+    },
+    "buf": {
+      "type": "bytes",
+      "initial": [
+        7,
+        8
+      ]
+    }
+  },
+  "events": {
+    "go": {
+      "origin": "application",
+      "fields": {
+        "$local0": "int"
+      }
+    },
+    "start": {
+      "origin": "application",
+      "fields": {}
+    },
+    "expireZ": {
+      "origin": "timer",
+      "fields": {}
+    },
+    "expireA": {
+      "origin": "timer",
+      "fields": {}
+    },
+    "bad": {
+      "origin": "application",
+      "fields": {}
+    }
+  },
+  "messages": {
+    "out": {
+      "fields": {
+        "n": "int",
+        "data": "bytes"
+      }
+    }
+  },
+  "timers": {
+    "z": {
+      "event": "expireZ"
+    },
+    "a": {
+      "event": "expireA"
+    }
+  },
+  "transitions": [
+    {
+      "id": "go",
+      "from": "Ready",
+      "to": "S",
+      "event": "go",
+      "guard": true,
+      "actions": [
+        {
+          "let": {
+            "name": "old",
+            "value": {
+              "var": "buf"
+            }
+          }
+        },
+        {
+          "set": {
+            "var": "buf",
+            "value": {
+              "bytes": [
+                9
+              ]
+            }
+          }
+        },
+        {
+          "let": {
+            "name": "saved",
+            "value": {
+              "var": "n"
+            }
+          }
+        },
+        {
+          "set": {
+            "var": "n",
+            "value": {
+              "event": "$local0"
+            }
+          }
+        },
+        {
+          "let": {
+            "name": "sum",
+            "value": {
+              "op": "add",
+              "args": [
+                {
+                  "local": "saved"
+                },
+                {
+                  "var": "n"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "set": {
+            "var": "n",
+            "value": {
+              "local": "sum"
+            }
+          }
+        },
+        {
+          "emit": {
+            "message": "out",
+            "fields": {
+              "n": {
+                "local": "sum"
+              },
+              "data": {
+                "local": "old"
+              }
+            }
+          }
+        }
+      ],
+      "requirements": [
+        "R"
+      ]
+    },
+    {
+      "id": "start",
+      "from": "S",
+      "to": "Ready",
+      "event": "start",
+      "guard": true,
+      "actions": [
+        {
+          "arm": {
+            "timer": "z",
+            "delay_ms": 5
+          }
+        },
+        {
+          "arm_if": {
+            "when": {
+              "timer_active": "z"
+            },
+            "timer": "a",
+            "delay_ms": 5
+          }
+        }
+      ],
+      "requirements": [
+        "R"
+      ]
+    },
+    {
+      "id": "expireZ",
+      "from": "Ready",
+      "to": "Ready",
+      "event": "expireZ",
+      "guard": true,
+      "actions": [
+        {
+          "let": {
+            "name": "saved",
+            "value": {
+              "var": "buf"
+            }
+          }
+        },
+        {
+          "set": {
+            "var": "buf",
+            "value": {
+              "bytes": [
+                2
+              ]
+            }
+          }
+        },
+        {
+          "emit": {
+            "message": "out",
+            "fields": {
+              "n": 2,
+              "data": {
+                "local": "saved"
+              }
+            }
+          }
+        }
+      ],
+      "requirements": [
+        "R"
+      ]
+    },
+    {
+      "id": "expireA",
+      "from": "Ready",
+      "to": "Ready",
+      "event": "expireA",
+      "guard": {
+        "timer_active": "a"
+      },
+      "actions": [
+        {
+          "let": {
+            "name": "saved",
+            "value": {
+              "var": "buf"
+            }
+          }
+        },
+        {
+          "set": {
+            "var": "buf",
+            "value": {
+              "bytes": [
+                1
+              ]
+            }
+          }
+        },
+        {
+          "emit": {
+            "message": "out",
+            "fields": {
+              "n": 1,
+              "data": {
+                "local": "saved"
+              }
+            }
+          }
+        },
+        {
+          "cancel_if": {
+            "when": {
+              "timer_active": "a"
+            },
+            "timer": "z"
+          }
+        }
+      ],
+      "requirements": [
+        "R"
+      ]
+    },
+    {
+      "id": "bad",
+      "from": "Ready",
+      "to": "S",
+      "event": "bad",
+      "guard": true,
+      "actions": [
+        {
+          "arm": {
+            "timer": "z",
+            "delay_ms": 0
+          }
+        }
+      ],
+      "requirements": [
+        "R"
+      ]
+    }
+  ],
+  "invariants": [
+    {
+      "id": "small",
+      "assert": {
+        "op": "le",
+        "args": [
+          {
+            "var": "n"
+          },
+          10
+        ]
+      },
+      "requirements": [
+        "R"
+      ]
+    }
+  ]
+}

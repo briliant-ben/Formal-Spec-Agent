@@ -5,7 +5,7 @@ from pathlib import Path
 
 from protocol_lab import codegen
 from protocol_lab.ir import Machine, load, validate
-from . import codegen_lib, lean_examples07, lean_timed_contracts
+from . import codegen_lib, lean_timed07, lean_examples07, lean_timed_contracts
 from .lean_locals import action_sources
 from .lean_machine import MachineView
 from .lean_typed import View
@@ -43,6 +43,11 @@ def inspect_model(model, cases=None):
             pass
 
     probe("lean-actions07", "generate ordered action lists only", actions)
+    if cases is None and model["ir_version"] == "0.7":
+        rows["lean-timed07"] = dict(scope="finite timed sequences", integers="mathematical",
+                                    status="needs_cases")
+    else:
+        probe("lean-timed07", "generate finite timed sequences", lambda: lean_timed07.generate(model, cases))
     if cases is None and model["ir_version"] == "0.7" and not model["timers"]:
         rows["lean-examples07"] = dict(scope="finite single dispatch", integers="mathematical",
                                        status="needs_cases")
