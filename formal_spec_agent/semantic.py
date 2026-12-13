@@ -1,0 +1,194 @@
+"""Semantic model queries and transactional edits checked against replay cases."""
+import argparse
+from copy import deepcopy
+from hashlib import sha256
+import json
+from pathlib import Path
+
+from protocol_lab.ir import Machine, ModelError, load, validate
+from protocol_lab.json_dag import compact, encode
+
+
+def digest(model):
+    # Retain positional ABI order, unlike the historical sorted model hash.
+    return sha256(compact(model).encode()).hexdigest()
+
+
+def reads(expr):
+    if type(expr) is not dict:
+        return set()
+    if "var" in expr:
+        return {expr["var"]}
+    return {n for e in expr.get("args", []) for n in reads(e)}
+
+
+def dependencies(rule):
+    inputs, writes, outputs, timers = reads(rule["guard"]), set(), set(), set()
+    for action in rule["actions"]:
+        kind, p = next(iter(action.items()))
+        if kind == "cancel":
+            timers.add(p)
+            continue
+        if kind == "set":
+            writes.add(p["var"])
+        if "message" in p:
+            outputs.add(p["message"])
+        if "timer" in p:
+            timers.add(p["timer"])
+        for key in ("when", "value", "delay_ms"):
+            inputs.update(reads(p.get(key)))
+        for e in p.get("fields", {}).values():
+            inputs.update(reads(e))
+    return dict(reads=sorted(inputs), writes=sorted(writes), emits=sorted(outputs),
+                timers=sorted(timers), requirements=rule["requirements"])
+
+
+def _snapshot(m):
+    return dict(m.snapshot(), now_ms=m.now_ms)
+
+
+def _check_case(model, case):
+    m = Machine(model)
+    if compact_sorted(_snapshot(m)) != compact_sorted(case["initial"]) or not case["steps"]:
+        raise ValueError("Expected a nonempty case starting from the model initial state")
+    hits, contexts = set(), set()
+    for index, step in enumerate(case["steps"]):
+        before, start = _snapshot(m), len(m.trace)
+        expected = step["expected"]
+        try:
+            if step["kind"] == "dispatch":
+                m.dispatch(step["event"], step["fields"], step["at_ms"])
+            elif step["kind"] == "timer":
+                m.step_timer(step["at_ms"])
+            elif step["kind"] == "tick":
+                m.tick(step["at_ms"])
+            else:
+                raise ValueError("Unsupported case operation")
+            trace = []
+            for row in m.trace[start:]:
+                hits.add(row["transition"])
+                contexts.add((row["before"]["state"], row["event"]["name"]))
+                trace.append(dict(rule=row["transition"], event=row["event"], at_ms=row["time_ms"],
+                                  after=dict(row["after"], now_ms=row["time_ms"]), emitted=row["emitted"]))
+            actual = dict(status="ok", after=_snapshot(m), trace=trace)
+        except ModelError as error:
+            actual = dict(status="error", error=str(error), after=_snapshot(m))
+        if actual["status"] != "ok" or compact_sorted(actual) != compact_sorted(expected):
+            return hits, contexts, dict(case=case["id"], index=index, before=before,
+                                        command={k: v for k, v in step.items() if k != "expected"},
+                                        expected=expected, actual=actual)
+    return hits, contexts, None
+
+
+def compact_sorted(data):
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+class Session:
+    """Index successful traces in memory. No certificate or untrusted cache is reused."""
+    def __init__(self, model, cases):
+        self._model = deepcopy(validate(model))
+        if self._model["ir_version"] not in ("0.6", "0.7"):
+            raise ValueError("Expected ordered IR 0.6 or 0.7")
+        self._cases, self._index = {}, {}
+        for case in cases:
+            name = case["id"]
+            if name in self._cases:
+                raise ValueError("Duplicate case ID")
+            self._cases[name] = deepcopy(case)
+            hits, contexts, failure = _check_case(self._model, case)
+            if failure:
+                raise ValueError(failure)
+            self._index[name] = (hits, contexts)
+
+    def snapshot(self):
+        return deepcopy(self._model)
+
+    def transition(self, rid):
+        return deepcopy(next(r for r in self._model["transitions"] if r["id"] == rid))
+
+    def query(self, *, variable=None, requirement=None):
+        rules = {}
+        for r in self._model["transitions"]:
+            d = dependencies(r)
+            if variable is not None and variable not in d["reads"] + d["writes"]:
+                continue
+            if requirement is not None and requirement not in d["requirements"]:
+                continue
+            rules[r["id"]] = dict(d, event=r["event"], source=r["from"], target=r["to"],
+                                  cases=[n for n, (hits, _) in self._index.items() if r["id"] in hits])
+        inv = [i["id"] for i in self._model["invariants"]
+               if (variable is None or variable in reads(i["assert"]))
+               and (requirement is None or requirement in i["requirements"])]
+        return deepcopy(dict(revision=digest(self._model), rules=rules, invariants=inv,
+                             requirements=self._model["requirements"]))
+
+    def edit(self, patch, *, lean_out=None):
+        if set(patch) != {"revision", "transition", "operation", "value"}:
+            raise ValueError("Malformed patch")
+        if patch["revision"] != digest(self._model):
+            raise ValueError("Stale model revision")
+        rid, op = patch["transition"], patch["operation"]
+        key = {"replace_guard": "guard", "replace_actions": "actions"}[op]
+        candidate = self.snapshot()
+        row = next((r for r in candidate["transitions"] if r["id"] == rid), None)
+        if row is None:
+            raise ValueError("Unknown transition")
+        previous = dependencies(row)
+        row[key] = deepcopy(patch["value"])
+        validate(candidate)
+        current = dependencies(row)
+        context = (row["from"], row["event"])
+        changed = set(previous["writes"] + current["writes"])
+        report = dict(transition=rid, old_revision=patch["revision"], revision=digest(candidate),
+                      affected_invariants=[i["id"] for i in candidate["invariants"]
+                                           if reads(i["assert"]) & changed],
+                      proof_status="requires_fresh_verification", checked=[], reused=[])
+        updated = {}
+        for name, (hits, contexts) in self._index.items():
+            # Changing a guard can enable a previously unselected sibling.
+            if (context in contexts if key == "guard" else rid in hits):
+                report["checked"].append(name)
+                new_hits, new_contexts, failure = _check_case(candidate, self._cases[name])
+                if failure:
+                    return dict(report, status="rejected", counterexample=deepcopy(failure))
+                updated[name] = (new_hits, new_contexts)
+            else:
+                report["reused"].append(name)
+        if not updated:
+            return dict(report, status="uncovered")
+        if lean_out is not None:
+            from .lean_examples07 import verify
+            checked = verify(candidate, [self._cases[n] for n in updated], lean_out)
+            report["proof_status"] = "affected_finite_examples_checked"
+            report["kernel_checked"] = list(checked["axioms"])
+        self._model = candidate
+        self._index.update(updated)
+        return dict(report, status="replay_passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path)
+    parser.add_argument("--cases", type=Path)
+    parser.add_argument("--variable")
+    parser.add_argument("--requirement")
+    parser.add_argument("--patch", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--lean-out", type=Path)
+    options = parser.parse_args()
+    session = Session(load(options.model), json.loads(options.cases.read_text()) if options.cases else [])
+    if options.patch:
+        result = session.edit(json.loads(options.patch.read_text()), lean_out=options.lean_out)
+        if result["status"] == "replay_passed" and options.output:
+            data = compact(encode(session.snapshot()))
+            with options.output.open("x") as stream:
+                stream.write(data + "\n")
+        print(json.dumps(result, indent=2))
+        return int(result["status"] != "replay_passed")
+    print(json.dumps(session.query(variable=options.variable, requirement=options.requirement), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
