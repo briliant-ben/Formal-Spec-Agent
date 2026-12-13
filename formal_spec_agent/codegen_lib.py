@@ -2613,7 +2613,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     )
     c.append('    int err = FSA_OK;')
     if events:
-        c.append(f'    fsa_val_t ev_norm[{max(max_ef, 1)}];')
+        c.append(f'    fsa_val_t ev_norm[{max(max_ef, 1)}] = {{0}};')
     c.append('    if (!m || !arena || !arena->buf) return -FSA_ERR_INVALID_ARG;')
     c.append('    uint32_t entry_used = arena->used;')
     c.append(f'    fsa_rt_ctx_t rt = {{ arena, &err, {PFX}_BYTE_CAP, NULL }};')
