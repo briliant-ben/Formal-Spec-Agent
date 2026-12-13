@@ -1,0 +1,41 @@
+# Typed authoring
+
+Use formal_spec_agent.hir.Block with a model schema and one event. Its field
+and var methods produce symbolic expressions. Use parenthesized comparisons,
+&, |, ~ and condition.choose(yes, no). Python truth tests fail immediately.
+A block records its actions in order. compile_model validates rules and returns
+a separate action origin map with source lines and requirement metadata.
+
+```python
+from formal_spec_agent.hir import Block, pure
+
+@pure("int", "int", result="int")
+def plus(x, y):
+    return x + y
+
+block = Block(schema, "receive")
+saved = block.call(plus, block.var("count"), block.field("delta"))
+block.set("count", saved)
+```
+
+A helper is a symbolic expression template. Body references to state, events,
+timers and locals are rejected. Calling through Block binds arguments in order,
+then binds the result. Python authoring code itself runs at build time and
+must be trusted. Only validated IR is accepted at the data boundary.
+
+formal_spec_agent.layout provides UInt(1..32), Enum, Struct and Array.
+Struct.declare flattens array and struct state and emits domain invariants.
+Bounds apply at invariant checks. Use UInt.wrap explicitly for modulo arithmetic.
+Array.unroll is a build-time expansion with a 256-element limit per dimension.
+Packet uses bit offsets from the least significant bit of the first byte and
+little-endian field values. It supports fixed sizes up to 4096 bytes and
+non-overlapping fields up to 32 bits. Parse returns a readability predicate
+and field expressions. Serialize returns a range predicate and a buffer with
+unspecified bits zero. Guard use with these predicates. Packing operations
+require adequate native arena space. Core expression depth limits still apply.
+
+Run python3 -m benchmarks.wifi_ack1 ~/Project/Formal-WiFi/ack1 ../ack-new
+from the repository root. This reuses the ACK-1 schema and requirement IDs,
+rebuilds all guards and actions, checks supplied case outputs against both
+interpreters and compiles and runs the classifier in C. The original project
+is read only. No transmission or full Wi-Fi behavior is modeled.
