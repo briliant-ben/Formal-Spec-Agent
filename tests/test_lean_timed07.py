@@ -66,3 +66,30 @@ class TimedTests(unittest.TestCase):
                                         text=True, capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("decide", result.stdout)
+
+    @unittest.skipUnless(LEAN, "Lean required")
+    def test_rearm_cancel_and_conflict(self):
+        from formal_spec_agent import ir_builder as B
+        model = self.model
+        rules = model["transitions"]
+        expiry = next(r for r in rules if r["id"] == "expireA")
+        expiry["actions"] = [
+            B.act_let("old", B.var("n")),
+            B.act_set("n", B.add_(B.local("old"), 1)),
+            B.act_cancel_if(B.timer_on("z"), "z"),
+            B.act_arm_if(B.le_(B.local("old"), 4), "a", 1)]
+        rules.append(dict(rules[-1], id="overlap"))
+        first = self.cases[0]
+        frames = []
+        for now in (5, 6, 7):
+            after = dict(state="Ready", now_ms=now, timers={"a": now+1} if now < 7 else {},
+                         variables=dict(n=now-1, buf=[7, 8]))
+            frames.append(dict(rule="expireA", event=dict(name="expireA", fields={}), at_ms=now,
+                               after=after, emitted=[]))
+        conflict = dict(kind="dispatch", at_ms=7, event="bad", fields={},
+                        expected=dict(status="error", fault="conflict"))
+        tick = dict(kind="tick", at_ms=7, expected=dict(status="ok", trace=frames, after=after))
+        case = dict(id="periodic", initial=first["initial"], steps=[first["steps"][0], conflict, tick])
+        with tempfile.TemporaryDirectory() as tmp:
+            report = verify(model, [case], Path(tmp) / "periodic")
+            self.assertEqual(list(report["axioms"]), ["periodic"])

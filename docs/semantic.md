@@ -41,7 +41,7 @@ python3 -m formal_spec_agent.semantic ../ack-new/model.json --cases "$cases" \
 
 ## Scope
 
-A session first checks every supplied successful reference trace, including
+A session first checks every supplied reference sequence, including
 external dispatch, timer and tick steps starting at the declared initial state.
 It retains an in-memory index. An action change rechecks cases that fired the
 rule. A guard change rechecks all cases that visited its source state and event,
@@ -52,12 +52,11 @@ results. Stale edits and type errors raise exceptions. Uncovered edits and
 failed checks never update the session. Direct invariant dependencies are a
 review aid. All invariants are checked during execution.
 
-The optional Lean path supports a nonempty collection of successful single
-dispatch examples on timer-free 0.7 models. For each input the generated goal
-checks the selected guard, all competing guards, the resulting state and
-declared values, emitted messages and invariants. The Python adapter translates
-the schema and supplies case data. It is not itself verified. Each run compiles
-fresh modules, checks the printed axioms and records SHA-256 digests. Its
-report describes finite evidence only. It gives no universal coverage claim,
-no verification of unreachable guards, and no C compiler proof. For an edit,
-only entries named in kernel_checked have fresh Lean checks.
+Failed batches discard their partial trace. Every edit therefore replays all
+cases containing an expected error. Only successful transitions supply coverage
+for accepting an edit. A case with an unexpected outcome rejects the edit even
+if the changed rule lacks coverage.
+
+The optional Lean path uses [timed sequence checks](lean-timed07.md) for IR 0.7.
+Only entries named in `kernel_checked` have fresh Lean checks. The smaller
+`lean_examples07` command above remains available for timer-free single dispatch.

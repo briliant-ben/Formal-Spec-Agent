@@ -15,7 +15,8 @@ The second command uses the Ubuntu audit fixture. Each row reports the exact
 probe performed. Accepted means the named admission or generation step passed.
 It makes no statement about the proof or compiler result. In particular the
 0.7 Lean action adapter accepts ordered local actions, including timer actions.
-The example gate checks only finite single external dispatches without timers.
+The lean-examples07 gate checks single external dispatches without timers.
+The [lean-timed07 gate](lean-timed07.md) handles finite command sequences.
 The separate legacy line interface rejects IR 0.7. A missing cases file is
 reported as needs_cases for otherwise eligible examples.
 
