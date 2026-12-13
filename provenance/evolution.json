@@ -44,8 +44,8 @@
     },
     "protocol_lab/ir.py": {
       "extracted_sha256": "9ad13f2218d3641eb7218a36a2edbf64f1710eee9548dde1897616e5e79bcfa7",
-      "current_sha256": "442948fefd61f7684217295c376e93fc2e96a9c02d36fd34a053ff6a56df98ac",
-      "change": "ordered-json-dag-v1+ir07-let"
+      "current_sha256": "9013a8f236c5d4221053315b8850d8791f03a2a2b4248f8fa91e83dcb3284ab2",
+      "change": "ordered-json-dag-v1+ir07-let+checked-i64"
     }
   },
   "retired": {

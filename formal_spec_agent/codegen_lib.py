@@ -2628,12 +2628,18 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     c.append('}')
     c.append('')
 
-    # Step & tick entrypoints
-    c.append(
+    # An external dispatch can commit several timer transitions before a
+    # later failure. Preflight only batches with callbacks and due timers.
+    transactional = model['ir_version'] == '0.7' and nt > 0 and max_emits > 0
+    signature = (
         f'int {pfx}_step_ws({pfx}_machine_t *m, int64_t now_ms, int event, '
         f'const fsa_val_t *args, int nargs, {pfx}_emit_fn on_emit, void *ctx, '
         f'fsa_arena_t *arena, {pfx}_machine_t *saved_buf, int *last_rule_out) {{'
     )
+    if transactional:
+        c.append('static ' + signature.replace(f'{pfx}_step_ws(', f'{pfx}_step_impl('))
+    else:
+        c.append(signature)
     c.append('    int err = FSA_OK;')
     if events:
         c.append(f'    fsa_val_t ev_norm[{max(max_ef, 1)}] = {{0}};')
@@ -2723,10 +2729,38 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     c.append('fail:')
     c.append(f'#if {PFX}_ATOMIC_ROLLBACK')
     c.append('    *m = *saved_buf;')
+    if model['ir_version'] == '0.7':
+        c.append('    if (last_rule_out) *last_rule_out = -1;')
     c.append('#endif')
     c.append('    return err ? -err : -FSA_ERR_INVALID_ARG;')
     c.append('}')
     c.append('')
+
+    if transactional:
+        c.extend([
+            f'#if {PFX}_ATOMIC_ROLLBACK',
+            f'static void {pfx}_discard(void *ctx, int id, const fsa_val_t *v, int n) {{',
+            '    (void)ctx; (void)id; (void)v; (void)n;',
+            '}',
+            '#endif',
+            signature,
+            f'#if {PFX}_ATOMIC_ROLLBACK',
+            '    if (!m || !arena || !saved_buf || saved_buf == m) return -FSA_ERR_INVALID_ARG;',
+            f'    int64_t due = {pfx}_next_due_ms(m);',
+            '    if (on_emit && due >= 0 && due <= now_ms) {',
+            '        fsa_arena_t probe = *arena;',
+            '        if (last_rule_out) *last_rule_out = -1;',
+            '        *saved_buf = *m;',
+            f'        int rc = {pfx}_step_impl(m, now_ms, event, args, nargs, {pfx}_discard,',
+            '                              NULL, &probe, saved_buf, NULL);',
+            '        *m = *saved_buf;',
+            '        if (rc != FSA_OK) return rc;',
+            '    }',
+            '#endif',
+            f'    return {pfx}_step_impl(m, now_ms, event, args, nargs, on_emit, ctx, arena, saved_buf, last_rule_out);',
+            '}',
+            '',
+        ])
 
     c.extend([
         f'int {pfx}_tick_one_ws({pfx}_machine_t *m, int64_t up_to_ms, {pfx}_emit_fn on_emit, void *ctx, '
@@ -2745,6 +2779,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         '    if (rc < 0) {',
         f'#if {PFX}_ATOMIC_ROLLBACK',
         '        *m = *saved_buf;',
+        *(['        if (last_rule_out) *last_rule_out = -1;'] if model['ir_version'] == '0.7' else []),
         '#endif',
         '        return err ? -err : -FSA_ERR_INVALID_ARG;',
         '    }',

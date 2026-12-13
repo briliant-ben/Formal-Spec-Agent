@@ -24,6 +24,17 @@ class ModelError(ValueError):
     pass
 
 
+class IntegerOverflow(ModelError):
+    """A mathematical integer cannot be represented in the checked C profile."""
+
+
+def _checked(value, machine):
+    if (type(value) is int and getattr(machine, "checked_i64", False)
+            and not -(1 << 63) <= value < (1 << 63)):
+        raise IntegerOverflow("Integer outside signed 64-bit domain")
+    return value
+
+
 class Uncovered(ModelError):
     """The model has no applicable rule; this is not a protocol verdict."""
 
@@ -167,7 +178,7 @@ def internet_checksum16(data):
 
 def evaluate(expr, machine, event=None, bindings=None):
     if type(expr) is not dict:
-        return expr
+        return _checked(expr, machine)
     if "local" in expr:
         return bindings[expr["local"]]
     if "clock_ms" in expr:
@@ -186,8 +197,17 @@ def evaluate(expr, machine, event=None, bindings=None):
         return machine.state == expr["state"]
     if "timer_active" in expr:
         return expr["timer_active"] in machine.timers
-    args = [evaluate(x, machine, event, bindings) for x in expr["args"]]
-    return {
+    op, operands = expr["op"], expr["args"]
+    if op in ("ite", "and", "or", "implies"):
+        test = evaluate(operands[0], machine, event, bindings)
+        if op == "and" and not test:
+            return False
+        if (op == "or" and test) or (op == "implies" and not test):
+            return True
+        selected = 2 if op == "ite" and not test else 1
+        return evaluate(operands[selected], machine, event, bindings)
+    args = [evaluate(x, machine, event, bindings) for x in operands]
+    result = {
         "rat_from_int": lambda a: {"n": a, "d": 1},
         "rat_add": lambda a, b: rational_value(fraction(a) + fraction(b)),
         "rat_sub": lambda a, b: rational_value(fraction(a) - fraction(b)),
@@ -197,10 +217,7 @@ def evaluate(expr, machine, event=None, bindings=None):
         "rat_ceil": lambda a: ceil(fraction(a)),
         "eq": lambda a, b: a == b,
         "ne": lambda a, b: a != b,
-        "and": lambda a, b: a and b,
-        "or": lambda a, b: a or b,
         "not": lambda a: not a,
-        "implies": lambda a, b: not a or b,
         "add": lambda a, b: a + b,
         "mul": lambda a, b: a * b,
         "le": lambda a, b: a <= b,
@@ -208,7 +225,6 @@ def evaluate(expr, machine, event=None, bindings=None):
         "seq_add": lambda a, b: (a + b) % MOD,
         "sub": lambda a, b: a - b,
         "min": min,
-        "ite": lambda condition, yes, no: yes if condition else no,
         "bytes_len": len,
         "bytes_concat": lambda a, b: a + b,
         "bytes_pack8_mod": lambda n: [n%256],
@@ -222,7 +238,8 @@ def evaluate(expr, machine, event=None, bindings=None):
         "seq_comparable": lambda a, b: (b - a) % MOD != HALF,
         "seq_lt": lambda a, b: 0 < (b - a) % MOD < HALF,
         "seq_le": lambda a, b: (b - a) % MOD < HALF,
-    }[expr["op"]](*args)
+    }[op](*args)
+    return _checked(result, machine)
 
 
 def validate(model):
@@ -387,7 +404,8 @@ def load(path):
 
 
 class Machine:
-    def __init__(self, model, initial=None):
+    def __init__(self, model, initial=None, *, checked_i64=False):
+        self.checked_i64 = checked_i64
         self.model = validate(copy.deepcopy(model))
         self.state = model["initial_state"]
         self.values = {k: copy.deepcopy(v["initial"]) for k, v in self.model["variables"].items()}
@@ -405,6 +423,7 @@ class Machine:
 
     def check_invariants(self):
         for key, var in self.model["variables"].items():
+            _checked(self.values[key], self)
             require(value_ok(self.values[key], var["type"]), f"Variable type violation: {key}")
         for inv in self.model["invariants"]:
             require(evaluate(inv["assert"], self), f"Invariant failed: {inv['id']}")
@@ -415,6 +434,7 @@ class Machine:
         require(schema is not None, f"Unknown event {name}")
         require(set(fields) == set(schema["fields"]), f"Event field mismatch: {name}")
         for key, kind in schema["fields"].items():
+            _checked(fields[key], self)
             require(value_ok(fields[key], kind), f"Bad event value: {key}")
         matches = [r for r in self.model["transitions"] if r["from"] == self.state and r["event"] == name and evaluate(r["guard"], self, event)]
         if not matches:
@@ -423,7 +443,7 @@ class Machine:
             raise Conflict(f"Overlapping rules: {[r['id'] for r in matches]}")
         rule = matches[0]
         before = self.snapshot()
-        if timer:
+        if timer is not None:
             del self.timers[timer]
         emitted = []
         bindings = {}
@@ -447,7 +467,7 @@ class Machine:
                     continue
                 delay = evaluate(arg["delay_ms"], self, event, bindings)
                 require(type(delay) is int and delay > 0, "Timer duration must be positive")
-                self.timers[arg["timer"]] = self.now_ms + delay
+                self.timers[arg["timer"]] = _checked(self.now_ms + delay, self)
         target = rule["to"]
         for case in rule.get("target_cases", []):
             if evaluate(case["when"], self, event):
@@ -461,6 +481,7 @@ class Machine:
         self.check_invariants()
 
     def _fire_next_timer(self, time_ms):
+        _checked(time_ms, self)
         require(type(time_ms) is int and time_ms >= self.now_ms, "Time must be monotonic integer milliseconds")
         require(bool(self.timers), "No active timer")
         timer = min(self.timers, key=lambda x: (self.timers[x], x))
@@ -480,6 +501,7 @@ class Machine:
         self.__dict__.update(candidate.__dict__)
 
     def _advance(self, time_ms):
+        _checked(time_ms, self)
         require(type(time_ms) is int and time_ms >= self.now_ms, "Time must be monotonic integer milliseconds")
         while self.timers and min(self.timers.values()) <= time_ms:
             self._fire_next_timer(min(self.timers.values()))
