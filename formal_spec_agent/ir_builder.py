@@ -1,4 +1,4 @@
-"""Typed Python AST builder helpers for declarative Protocol IR 0.6 models."""
+"""Typed Python AST builder helpers for declarative Protocol IR 0.6/0.7 models."""
 import json
 from pathlib import Path
 
@@ -261,6 +261,14 @@ def u16_align8_floor(u16_expr):
     return sub_(u16_expr, u8_mod8(lo))
 
 
+def local(name):
+    return {"local": name}
+
+
+def act_let(name, value):
+    return {"let": {"name": name, "value": value}}
+
+
 def act_set(var_name, value):
     return {"set": {"var": str(var_name), "value": value}}
 
@@ -310,9 +318,9 @@ def inv(iid, assert_expr, reqs):
 
 
 def validate_and_dump(model_dict, path):
-    """Validate Protocol IR 0.6 + c99 admission and write canonical formatted JSON."""
+    """Validate Protocol IR 0.6/0.7 + c99 admission and write canonical formatted JSON."""
     validate(model_dict)
-    admit(model_dict)
+    admit(model_dict, allow_locals=True)
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(model_dict, indent=2) + "\n", encoding="utf-8")

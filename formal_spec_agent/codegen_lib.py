@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sys
 
+from . import evidence
 from protocol_lab.codegen import (
     KINDS,
     Unsupported,
@@ -16,7 +17,8 @@ from protocol_lab.codegen import (
     integer,
     string_literals,
 )
-from protocol_lab.ir import infer, load, model_files
+from protocol_lab.typed_dag import _project
+from protocol_lab.ir import infer as ir_infer, load, model_files
 from protocol_lab.model_identity import model_hash
 
 HERE = Path(__file__).resolve().parent
@@ -401,7 +403,12 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
            fast_dispatch=False, debug_names=False, shared_runtime=False, byte_var_caps=None,
            config_header=None):
     """Render `(header_text, source_text, metadata)` for an admitted Protocol IR model."""
-    admit(model)
+    admit(model, allow_locals=True)
+    public_events = model['events']
+    infer = ir_infer
+    if model["ir_version"] in ("0.6", "0.7"):
+        projection = _project(model, separate_roots=True)
+        model, infer = projection.model, projection.kind
     if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', prefix):
         raise Unsupported(f'Invalid C symbol prefix: {prefix}')
     if config_header is not None:
@@ -972,7 +979,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             render_expr(r['guard'], ev)
             for act in r['actions']:
                 k, p = next(iter(act.items()))
-                if k == 'set':
+                if k in ('set', 'let'):
                     render_expr(p['value'], ev)
                 elif k in ('emit', 'emit_if'):
                     for val_e in p['fields'].values():
@@ -1806,14 +1813,14 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     # Metadata tables
     ev_n = max(len(events), 1)
     c.append(f'static const uint8_t {pfx}_event_origin[{ev_n}] = {{ ' +
-             (', '.join('1U' if model['events'][e]['origin'] == 'timer' else '0U' for e in events) if events else '0U') + ' };')
+             (', '.join('1U' if public_events[e]['origin'] == 'timer' else '0U' for e in events) if events else '0U') + ' };')
     c.append(f'static const int {pfx}_event_nfields[{ev_n}] = {{ ' +
-             (', '.join(str(len(model['events'][e]['fields'])) for e in events) if events else '0') + ' };')
-    max_ef = max((len(model['events'][e]['fields']) for e in events), default=1)
+             (', '.join(str(len(public_events[e]['fields'])) for e in events) if events else '0') + ' };')
+    max_ef = max((len(public_events[e]['fields']) for e in events), default=1)
     c.append(f'static const uint8_t {pfx}_event_kinds[{ev_n}][{max(max_ef, 1)}] = {{')
     if events:
         for e in events:
-            row = [str(KINDS[k]) for k in model['events'][e]['fields'].values()] or ['0']
+            row = [str(KINDS[k]) for k in public_events[e]['fields'].values()] or ['0']
             c.append('    { ' + ', '.join(row) + ' },')
     else:
         c.append('    { 0 },')
@@ -2034,11 +2041,31 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         ev = r['event']
         rule_emits = sum(1 for a in r['actions'] if next(iter(a)) in ('emit', 'emit_if'))
         units = []
+        if any('let' in a for a in r['actions']):
+            count = len(public_events[ev]['fields'])
+            width = len(model['events'][ev]['fields'])
+            if width - count > 256:
+                raise Unsupported('Local frame exceeds 256 private slots')
+            lines = [f'    fsa_val_t frame[{width}] = {{0}};']
+            if count:
+                lines.append(f'    memcpy(frame, ev, {count}U * sizeof(*ev));')
+            lines.append('    ev = frame;')
+            units.append((False, tuple(lines), None, None))
         for act in r['actions']:
             k, p = next(iter(act.items()))
             ulines = []
             outlinable = True
-            if k == 'set':
+            if k == 'let':
+                outlinable = False
+                slot = p['slot']
+                rhs = exp(p['value'], ev)
+                if p['type'] == 'bytes':
+                    rhs = f'fsa_arena_copy(rt->arena, {rhs}, rt->byte_cap, rt->err)'
+                    ulines.append(f'    frame[{slot}].bytes = {rhs};')
+                else:
+                    ulines.append(f'    frame[{slot}].i64 = {rhs};')
+                ulines.append('    if (*rt->err) return 0;')
+            elif k == 'set':
                 name = p['var']
                 app_m = _match_bvar_append(p['value'], name, byte_cap) if name in byte_vars else None
                 pre_t = []
@@ -2605,15 +2632,21 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     c.append('}')
     c.append('')
 
-    # Step & tick entrypoints
-    c.append(
+    # An external dispatch can commit several timer transitions before a
+    # later failure. Preflight only batches with callbacks and due timers.
+    transactional = model['ir_version'] == '0.7' and nt > 0 and max_emits > 0
+    signature = (
         f'int {pfx}_step_ws({pfx}_machine_t *m, int64_t now_ms, int event, '
         f'const fsa_val_t *args, int nargs, {pfx}_emit_fn on_emit, void *ctx, '
         f'fsa_arena_t *arena, {pfx}_machine_t *saved_buf, int *last_rule_out) {{'
     )
+    if transactional:
+        c.append('static ' + signature.replace(f'{pfx}_step_ws(', f'{pfx}_step_impl('))
+    else:
+        c.append(signature)
     c.append('    int err = FSA_OK;')
     if events:
-        c.append(f'    fsa_val_t ev_norm[{max(max_ef, 1)}];')
+        c.append(f'    fsa_val_t ev_norm[{max(max_ef, 1)}] = {{0}};')
     c.append('    if (!m || !arena || !arena->buf) return -FSA_ERR_INVALID_ARG;')
     c.append('    uint32_t entry_used = arena->used;')
     c.append(f'    fsa_rt_ctx_t rt = {{ arena, &err, {PFX}_BYTE_CAP, NULL }};')
@@ -2700,10 +2733,38 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     c.append('fail:')
     c.append(f'#if {PFX}_ATOMIC_ROLLBACK')
     c.append('    *m = *saved_buf;')
+    if model['ir_version'] == '0.7':
+        c.append('    if (last_rule_out) *last_rule_out = -1;')
     c.append('#endif')
     c.append('    return err ? -err : -FSA_ERR_INVALID_ARG;')
     c.append('}')
     c.append('')
+
+    if transactional:
+        c.extend([
+            f'#if {PFX}_ATOMIC_ROLLBACK',
+            f'static void {pfx}_discard(void *ctx, int id, const fsa_val_t *v, int n) {{',
+            '    (void)ctx; (void)id; (void)v; (void)n;',
+            '}',
+            '#endif',
+            signature,
+            f'#if {PFX}_ATOMIC_ROLLBACK',
+            '    if (!m || !arena || !saved_buf || saved_buf == m) return -FSA_ERR_INVALID_ARG;',
+            f'    int64_t due = {pfx}_next_due_ms(m);',
+            '    if (on_emit && due >= 0 && due <= now_ms) {',
+            '        fsa_arena_t probe = *arena;',
+            '        if (last_rule_out) *last_rule_out = -1;',
+            '        *saved_buf = *m;',
+            f'        int rc = {pfx}_step_impl(m, now_ms, event, args, nargs, {pfx}_discard,',
+            '                              NULL, &probe, saved_buf, NULL);',
+            '        *m = *saved_buf;',
+            '        if (rc != FSA_OK) return rc;',
+            '    }',
+            '#endif',
+            f'    return {pfx}_step_impl(m, now_ms, event, args, nargs, on_emit, ctx, arena, saved_buf, last_rule_out);',
+            '}',
+            '',
+        ])
 
     c.extend([
         f'int {pfx}_tick_one_ws({pfx}_machine_t *m, int64_t up_to_ms, {pfx}_emit_fn on_emit, void *ctx, '
@@ -2722,6 +2783,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         '    if (rc < 0) {',
         f'#if {PFX}_ATOMIC_ROLLBACK',
         '        *m = *saved_buf;',
+        *(['        if (last_rule_out) *last_rule_out = -1;'] if model['ir_version'] == '0.7' else []),
         '#endif',
         '        return err ? -err : -FSA_ERR_INVALID_ARG;',
         '    }',
@@ -3359,7 +3421,7 @@ def generate_lib(model_file, out, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_C
     out = Path(out).resolve()
     if out.exists():
         raise ValueError('Fresh output directory required')
-    paths = model_files(model_file) + [HERE / 'codegen_lib.py', HERE / 'codegen_lib_runtime.h']
+    paths = model_files(model_file) + [evidence.ROOT / n for n in evidence.NATIVE]
     inputs = {str(p): _sha256(p) for p in paths}
     m = load(model_file)
     h_text, c_text, meta = render(
@@ -3378,6 +3440,12 @@ def generate_lib(model_file, out, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_C
         'schema': 'fsa-codegen-lib-v1',
         'model_file': str(model_file),
         'model_semantic_sha256': model_hash(m),
+        'model_ordered_sha256': evidence.ordered_hash(m),
+        'generation_input_sha256': evidence.identity('fsa-lib-inputs-v1', {
+            'ordered_model': evidence.ordered_hash(m),
+            'dependencies': {n: inputs[str(evidence.ROOT / n)] for n in evidence.NATIVE},
+            'options': [prefix, byte_cap, arena_cap, fast_dispatch, debug_names, byte_var_caps, config_header],
+        }),
         'inputs': inputs,
         'outputs': {
             'fsa_lib_runtime.h': _sha256(out / 'fsa_lib_runtime.h'),

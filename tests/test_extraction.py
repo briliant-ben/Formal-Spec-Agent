@@ -19,6 +19,8 @@ class ExtractionTests(unittest.TestCase):
         categories['protocol_lab/pipeline/worker.py']='lean-timed-flow-v8'
         categories['protocol_lab/flow.py']='typed-observation-v1'
         categories['tests/test_rational_clock.py']='rational-reference-and-lean-scope'
+        categories['protocol_lab/ir.py']='ordered-json-dag-v1+ir07-let+checked-i64+typed-dag-v1'
+        categories['protocol_lab/codegen/__init__.py']+='+ir07-library-admission'
         self.assertEqual(set(changes),set(categories))
         retired = evolution['retired']
         self.assertEqual(set(retired), {row['target'] for row in manifest['files']

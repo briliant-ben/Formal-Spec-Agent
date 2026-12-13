@@ -216,3 +216,17 @@ Difference and traceability. The separate [timed endpoint proof](docs/lean-timed
 checks all 335 raw firings, 18 guard conflict groups and dispatch contracts of
 the pinned TCP/IP model. Reachability coverage and C compiler correctness remain
 separate obligations.
+
+See [architecture decisions](ARCHITECTURE.md) and the [optional JSON DAG codec](docs/json-dag.md).
+
+## Protocol IR 0.7 development
+
+* [Local bindings and backend boundaries](docs/ir07.md)
+* [Typed Python modeling and Wi-Fi ACK-1](docs/hir.md)
+* [Semantic queries, transactional edits and finite Lean checks](docs/semantic.md)
+* [Lean execution, timer progress and rollback](docs/lean-timed07.md)
+* [Typed expression sharing and TCP/IP benchmarks](docs/typed-dag.md)
+
+[Ubuntu IR 0.7 pilot results and reproduction commands](docs/ir07-validation.md)
+
+[Backend probes, checked arithmetic and evidence pins](docs/semantics07.md)
