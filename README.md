@@ -224,3 +224,5 @@ See [architecture decisions](ARCHITECTURE.md) and the [optional JSON DAG codec](
 * [Local bindings and backend boundaries](docs/ir07.md)
 * [Typed Python modeling and Wi-Fi ACK-1](docs/hir.md)
 * [Semantic queries, transactional edits and finite Lean checks](docs/semantic.md)
+
+[Ubuntu IR 0.7 pilot results and reproduction commands](docs/ir07-validation.md)
