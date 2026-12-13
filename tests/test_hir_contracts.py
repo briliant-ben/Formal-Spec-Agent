@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-from benchmarks.hir_packet import build, cases
+from hir_packet_fixture import build, cases
 from formal_spec_agent.codegen_lib import generate_lib
 from formal_spec_agent.hir import Block, Expr, Helpers, compile_model, pure
 from formal_spec_agent.interfaces import check_interfaces

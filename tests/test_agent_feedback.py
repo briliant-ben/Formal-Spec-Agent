@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from benchmarks.hir_packet import build, cases
+from hir_packet_fixture import build, cases
 from formal_spec_agent.semantic import Session, brief, digest
 from test_semantic import fixture
 
