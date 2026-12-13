@@ -69,6 +69,41 @@ class Array:
     def unroll(self, fn):
         return tuple(fn(i) for i in range(self.count))
 
+    def _slots(self, block, prefix):
+        kind = "int" if isinstance(self.element, (UInt, Enum)) else self.element
+        if type(kind) is not str:
+            raise TypeError("Indexed access requires scalar elements")
+        return self.unroll(lambda i: expect(block.var(f"{prefix}.{i}"), kind))
+
+    def read(self, block, prefix, index, default):
+        """Return (in_bounds, value). The balanced selection keeps depth logarithmic."""
+        slots = self._slots(block, prefix)
+        x = expect(index, "int")
+        valid = (x >= 0) & (x < self.count)
+
+        def select(lo, hi):
+            if hi - lo == 1:
+                return slots[lo]
+            mid = (lo + hi) // 2
+            return (x < mid).choose(select(lo, mid), select(mid, hi))
+
+        return valid, valid.choose(select(0, self.count), default)
+
+    def write(self, block, prefix, index, value):
+        """Capture index and value before any slot is updated. Invalid indices do nothing."""
+        slots = self._slots(block, prefix)
+        x, v = expect(index, "int"), expect(value, slots[0].kind)
+        x = block.capture(x)
+        valid = (x >= 0) & (x < self.count)
+        v = block.capture(valid.choose(v, slots[0]))
+        for i, old in enumerate(slots):
+            block.set(f"{prefix}.{i}", (x == i).choose(v, old))
+        return valid
+
+    def fold(self, block, prefix, initial, fn):
+        slots = self._slots(block, prefix)
+        return block.fold(self.count, initial, lambda acc, i: fn(acc, slots[i]))
+
 
 class Struct:
     def __init__(self, **members):
@@ -106,28 +141,51 @@ class Struct:
         schema["invariants"].extend(checks)
 
 
+@dataclass(frozen=True)
+class BitField:
+    """Little counts from the LSB, big from the MSB of the first octet."""
+    offset: int
+    width: int
+    order: str = "little"
+
+    def __post_init__(self):
+        UInt(self.width)
+        if type(self.offset) is not int or self.offset < 0 or self.order not in ("little", "big"):
+            raise ValueError("Invalid bit field")
+
+    def chunks(self):
+        for index, low, n, shift in pieces(self.offset, self.width):
+            if self.order == "big":
+                yield index, 8 - low - n, n, self.width - shift - n
+            else:
+                yield index, low, n, shift
+
+
 class Packet:
-    """Fixed-size packet. Bit offsets count from bit 0 of the first octet."""
+    """Fixed-size packet. Legacy pairs retain their little-endian meaning."""
     def __init__(self, size, **fields):
         if type(size) is not int or not 1 <= size <= 4096:
             raise ValueError("Invalid packet length")
         self.size, self.fields = size, fields
+        self._layout = {}
         used = set()
-        for name, (offset, width) in fields.items():
-            UInt(width)
-            if type(offset) is not int or offset < 0 or offset + width > size * 8:
+        for name, spec in fields.items():
+            field = spec if isinstance(spec, BitField) else BitField(*spec)
+            if field.offset + field.width > size * 8:
                 raise ValueError(name)
-            bits = set(range(offset, offset + width))
-            if used & bits:
-                raise ValueError("Overlapping fields")
-            used.update(bits)
+            for index, low, n, _ in field.chunks():
+                bits = set(range(index * 8 + low, index * 8 + low + n))
+                if used & bits:
+                    raise ValueError("Overlapping fields")
+                used.update(bits)
+            self._layout[name] = field
 
     def parse(self, data):
         data = expect(data, "bytes")
         values = {}
-        for name, (offset, width) in self.fields.items():
+        for name, field in self._layout.items():
             result = literal(0)
-            for i, low, n, shift in pieces(offset, width):
+            for i, low, n, shift in field.chunks():
                 result = result + octet_bits(data.at(i), low, n) * (1 << shift)
             values[name] = result
         return data.length() >= self.size, values
@@ -135,13 +193,13 @@ class Packet:
     def serialize(self, **values):
         if values.keys() != self.fields.keys():
             raise ValueError("Packet fields mismatch")
-        valid = literal(True)
+        predicates = []
         octets = [literal(0)] * self.size
-        for name, (offset, width) in self.fields.items():
+        for name, field in self._layout.items():
             x = expect(values[name], "int")
-            valid = valid & UInt(width).valid(x)
+            predicates.append(UInt(field.width).valid(x))
             packed = Expr("bytes", B.pack32be(x.node))
-            for i, low, n, shift in pieces(offset, width):
+            for i, low, n, shift in field.chunks():
                 # Extract from the source word, crossing an octet if necessary.
                 pos, start = divmod(shift, 8)
                 first = min(n, 8 - start)
@@ -152,7 +210,10 @@ class Packet:
         parts = [B.pack8(x.node) for x in octets]
         while len(parts) > 1:
             parts = [B.b_concat(*parts[i:i+2]) for i in range(0, len(parts), 2)]
-        return valid, Expr("bytes", parts[0])
+        while len(predicates) > 1:
+            predicates = [a & b for a, b in zip(predicates[::2], predicates[1::2])] + (
+                predicates[-1:] if len(predicates) % 2 else [])
+        return predicates[0] if predicates else literal(True), Expr("bytes", parts[0])
 
 
 def pieces(offset, width):

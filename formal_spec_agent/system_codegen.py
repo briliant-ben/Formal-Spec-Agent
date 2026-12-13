@@ -10,6 +10,7 @@ from protocol_lab.codegen import Unsupported, integer
 from protocol_lab.ir import load
 
 from . import codegen_lib
+from .interfaces import check_interfaces
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = 'fsa-system-v1'
@@ -193,6 +194,7 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
         if not isinstance(config_header, str) or not re.fullmatch(r'[A-Za-z0-9_./-]+', config_header):
             raise ValueError(f'Invalid config_header: {config_header!r}')
     modules, mod_order = _load_modules(recipe, recipe_dir, byte_cap_default)
+    recipe = check_interfaces(recipe, {mid: m["model"] for mid, m in modules.items()})
     hooks = recipe.get('architecture_hooks') or {}
     host_outputs = list(recipe.get('host_outputs', []))
     routes = recipe.get('routes', {})
