@@ -60,3 +60,23 @@ if the changed rule lacks coverage.
 The optional Lean path uses [timed sequence checks](lean-timed07.md) for IR 0.7.
 Only entries named in `kernel_checked` have fresh Lean checks. The smaller
 `lean_examples07` command above remains available for timer-free single dispatch.
+
+## Finding the source of a rejected edit
+
+Pass the source map returned by `compile_model` as `origins=` to Session,
+or use `--origins origins.json` on the command line. Maps include the ordered
+model digest, rule and action locations, helper definitions, fold iterations
+and requirement metadata. A stale map is rejected. The digest associates a
+map with a model revision. Source locations are author-supplied metadata.
+
+`session.query(requirement="SUM")` lists expression root paths and their
+source sites. Query a shared expression with `session.query(node=i)` or
+`--node i` to list every enclosing root in the same revision. The index
+includes invariant expressions. Node IDs are local to one compilation.
+
+If an edit fails replay, `counterexample.baseline` gives the original rule,
+requirement records and changed positions. Read these alongside the expected
+and actual observations. Positions refer to the pre-edit list. An appended
+action has no prior location. A positional diff can mark multiple shifted
+actions and does not infer a unique cause. A successful revision change
+invalidates the old map. Rebuild the map from the revised authoring source.
