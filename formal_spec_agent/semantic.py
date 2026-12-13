@@ -225,13 +225,15 @@ class Session:
             result["uses"] = [u for u in uses if u["id"] in (rules if u["path"][0] == "transitions" else inv)]
         return deepcopy(result)
 
-    def edit(self, patch, *, lean_out=None):
+    def _plan(self, patch):
         if set(patch) != {"revision", "transition", "operation", "value"}:
             raise ValueError("Malformed patch")
         if patch["revision"] != digest(self._model):
             raise ValueError("Stale model revision")
         rid, op = patch["transition"], patch["operation"]
-        key = {"replace_guard": "guard", "replace_actions": "actions"}[op]
+        key = {"replace_guard": "guard", "replace_actions": "actions"}.get(op)
+        if not key:
+            raise ValueError("Unknown patch operation")
         candidate = self.snapshot()
         row = next((r for r in candidate["transitions"] if r["id"] == rid), None)
         if row is None:
@@ -246,25 +248,38 @@ class Session:
                       affected_invariants=[i["id"] for i in candidate["invariants"]
                                            if reads(i["assert"]) & changed],
                       proof_status="requires_fresh_verification", checked=[], reused=[])
-        updated = {}
-        covered = False
+        reasons = {}
         for name, (hits, contexts) in self._index.items():
             # Changing a guard can enable a previously unselected sibling.
             # Failed batches discard partial traces, so their dependencies are unknown.
             failed = any(s["expected"]["status"] == "error" for s in self._cases[name]["steps"])
             relevant = context in contexts if key == "guard" else rid in hits
-            covered |= relevant
-            if failed or relevant:
-                report["checked"].append(name)
-                new_hits, new_contexts, failure = _check_case(candidate, self._cases[name])
-                if failure:
-                    if self._sources is not None:
-                        failure["baseline"] = self._sources.explain(self.transition(rid), row, key)
-                    return dict(report, status="rejected", counterexample=deepcopy(failure))
-                updated[name] = (new_hits, new_contexts)
+            if relevant:
+                reasons[name] = "guard_context" if key == "guard" else "executed"
+            elif failed:
+                reasons[name] = "rollback"
             else:
                 report["reused"].append(name)
-        if not covered:
+        return candidate, row, key, report, reasons
+
+    def impact(self, patch):
+        """Validate and explain the replay plan without running or committing the edit."""
+        _, _, _, report, reasons = self._plan(patch)
+        covered = any(reason != "rollback" for reason in reasons.values())
+        return dict(report, status="preview", planned=reasons, covered=covered)
+
+    def edit(self, patch, *, lean_out=None):
+        candidate, row, key, report, reasons = self._plan(patch)
+        updated = {}
+        for name in reasons:
+            report["checked"].append(name)
+            new_hits, new_contexts, failure = _check_case(candidate, self._cases[name])
+            if failure:
+                if self._sources is not None:
+                    failure["baseline"] = self._sources.explain(self.transition(row["id"]), row, key)
+                return dict(report, status="rejected", counterexample=deepcopy(failure))
+            updated[name] = (new_hits, new_contexts)
+        if not any(reason != "rollback" for reason in reasons.values()):
             return dict(report, status="uncovered")
         if lean_out is not None:
             from .lean_timed07 import verify
@@ -278,6 +293,77 @@ class Session:
         return dict(report, status="replay_passed")
 
 
+def _difference(want, got, path=()):
+    """Prefer the first divergent transition to the resulting final snapshot."""
+    if type(want) is type(got):
+        if isinstance(want, dict):
+            order = ("status", "fault", "trace", "rule", "event", "at_ms", "emitted", "after")
+            keys = want.keys() | got.keys()
+            for k in [k for k in order if k in keys] + sorted(keys.difference(order)):
+                if k not in want or k not in got:
+                    return path + (k,), k in want, k in got, "present"
+                diff = _difference(want[k], got[k], path + (k,))
+                if diff:
+                    return diff
+            return None
+        if isinstance(want, list):
+            for i, (a, b) in enumerate(zip(want, got)):
+                diff = _difference(a, b, path + (i,))
+                if diff:
+                    return diff
+            if len(want) == len(got):
+                return None
+            return path, len(want), len(got), "length"
+        if want == got:
+            return None
+
+    def small(value):
+        if isinstance(value, (dict, list)):
+            return dict(type=type(value).__name__, length=len(value))
+        return value[:96] + "…" if isinstance(value, str) and len(value) > 96 else value
+
+    return path, small(want), small(got), "value"
+
+
+def brief(report):
+    """Compact display only. Verification always compares complete observations."""
+    failure = report.get("counterexample")
+    if not failure:
+        return report
+    got = failure["actual"]
+    path, want, actual, mode = _difference(failure["expected"], got)
+    if got.get("status") == "error":
+        hint = {"conflict": "Check overlapping guards in this state and event.",
+                "uncovered": "Check the guard and source state.",
+                "invariant": "Check writes against the transition invariants.",
+                "badDelay": "Check that the timer delay is positive."}.get(
+                    got.get("fault"), "Inspect the failed command and its pre-state.")
+    elif "emitted" in path:
+        hint = "Check the emitted field and the order of local captures."
+    elif "timers" in path or "at_ms" in path:
+        hint = "Check timer deadlines, cancellation and firing order."
+    elif "rule" in path or path == ("trace",):
+        hint = "Check guard selection and event order."
+    else:
+        hint = "Check ordered assignments to the differing field."
+    result = dict(status=report["status"], transition=report["transition"],
+                  case=failure["case"], step=failure["index"], path=list(path),
+                  comparison=mode, expected=want, actual=actual, hint=hint)
+    if got.get("status") == "error":
+        result["fault"] = got.get("fault", "unknown")
+    if "baseline" in failure:
+        base = failure["baseline"]
+        result["requirements"] = list(base["requirements"])
+        sites = []
+        for change in base["changes"]:
+            site = change.get("site") or next((u["site"] for u in change["uses"] if u["site"]), None)
+            if site and site not in sites:
+                sites.append(site)
+        result["sites"] = sites[:3]
+        result["additional_sites"] = max(0, len(sites) - 3)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
@@ -289,16 +375,26 @@ def main():
     parser.add_argument("--patch", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--lean-out", type=Path)
+    parser.add_argument("--impact", action="store_true", help="Preview affected cases only")
+    parser.add_argument("--brief", action="store_true", help="Show the first replay difference")
     options = parser.parse_args()
+    if (options.impact or options.brief) and not options.patch:
+        parser.error("--impact and --brief require --patch")
+    if options.impact and (options.output or options.lean_out):
+        parser.error("--impact cannot write a model or run Lean")
     session = Session(load(options.model), json.loads(options.cases.read_text()) if options.cases else [],
                       origins=json.loads(options.origins.read_text()) if options.origins else None)
     if options.patch:
-        result = session.edit(json.loads(options.patch.read_text()), lean_out=options.lean_out)
+        patch = json.loads(options.patch.read_text())
+        if options.impact:
+            print(json.dumps(session.impact(patch), indent=2))
+            return 0
+        result = session.edit(patch, lean_out=options.lean_out)
         if result["status"] == "replay_passed" and options.output:
             data = compact(encode(session.snapshot()))
             with options.output.open("x") as stream:
                 stream.write(data + "\n")
-        print(json.dumps(result, indent=2))
+        print(json.dumps(brief(result) if options.brief else result, indent=2))
         return int(result["status"] != "replay_passed")
     print(json.dumps(session.query(variable=options.variable, requirement=options.requirement, node=options.node), indent=2))
     return 0

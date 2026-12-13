@@ -80,3 +80,29 @@ and actual observations. Positions refer to the pre-edit list. An appended
 action has no prior location. A positional diff can mark multiple shifted
 actions and does not infer a unique cause. A successful revision change
 invalidates the old map. Rebuild the map from the revised authoring source.
+
+## Low-cost edit feedback
+
+Use the existing case index to preview a patch or to show one concrete
+difference. With the model and case files from the [register example](hir.md),
+supply a patch with the revision returned by the query command.
+
+```sh
+python3 -m formal_spec_agent.semantic "$d/model.json" --cases "$d/cases.json" --patch patch.json --impact
+python3 -m formal_spec_agent.semantic "$d/model.json" --cases "$d/cases.json" --patch patch.json --origins "$d/origins.json" --brief
+```
+
+Session.impact(patch) validates the candidate and reports the planned cases.
+An executed rule selects its action tests. A changed guard selects every
+visited sibling context. A case with a discarded trace is always included
+for rollback safety. Rollback alone cannot establish coverage. Reused cases
+refer to the in-memory baseline only. A fresh CLI process still checks the
+baseline, so reuse one Session for repeated edits. Preview skips candidate
+execution and Lean. An ordinary edit stops at the first failing case.
+
+The optional brief display prefers the first differing transition over the
+final snapshot. Byte offsets and step indices start at zero. Length and
+presence differences carry a comparison label. Hints are diagnostic leads.
+The default output retains the entire counterexample. Use brief(report)
+for the same compact view from Python. An unsuccessful edit or a failed
+verification leaves the session unchanged.
