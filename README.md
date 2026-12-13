@@ -218,3 +218,9 @@ the pinned TCP/IP model. Reachability coverage and C compiler correctness remain
 separate obligations.
 
 See [architecture decisions](ARCHITECTURE.md) and the [optional JSON DAG codec](docs/json-dag.md).
+
+## Protocol IR 0.7 development
+
+* [Local bindings and backend boundaries](docs/ir07.md)
+* [Typed Python modeling and Wi-Fi ACK-1](docs/hir.md)
+* [Semantic queries, transactional edits and finite Lean checks](docs/semantic.md)
