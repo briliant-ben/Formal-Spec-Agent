@@ -226,3 +226,5 @@ See [architecture decisions](ARCHITECTURE.md) and the [optional JSON DAG codec](
 * [Semantic queries, transactional edits and finite Lean checks](docs/semantic.md)
 
 [Ubuntu IR 0.7 pilot results and reproduction commands](docs/ir07-validation.md)
+
+[Backend probes, checked arithmetic and evidence pins](docs/semantics07.md)

@@ -29,7 +29,7 @@ Key flags:
 2. **Decision-tree rule dispatch**: partitions rules by `(state, event)` and recursively splits on pure equality constraints (`switch (lhs)`), shrinking code size and eliminating linear rule scans on large protocols.
 3. **Deduplicated shared pure expressions & static RO-data byte literals**: compound expressions appearing cleanly across multiple rules/actions are lowered once to shared helpers, and non-empty IR byte literals are interned once into `static const uint8_t` tables (avoiding stack compound literals inside helpers).
 4. **Embeddable timer stepping**: supports both batch expiry (`<prefix>_tick`) and single-timer stepping (`<prefix>_tick_one` + `<prefix>_next_due_ms`) for event loops and deterministic trace harnesses.
-5. **Callback semantics**: when `ATOMIC_ROLLBACK=1`, failing inside a transition rolls back machine state `*m`, while any prior completed timer firings during `<prefix>_advance` have already invoked `on_emit` for their committed transitions. All `emit` expressions are validated even when `on_emit == NULL`.
+5. **Callback semantics**: for IR 0.6 and earlier, when `ATOMIC_ROLLBACK=1`, failing inside a transition rolls back machine state `*m`, while any prior completed timer firings during `<prefix>_advance` have already invoked `on_emit` for their committed transitions. IR 0.7 with rollback enabled preflights due timer batches before delivery. See [conformance profiles](semantics07.md) for callback restrictions. All `emit` expressions are validated even when `on_emit == NULL`.
 
 ## Baseline verification (`TCPIP-Model` legacy 24-path / 157-transition regression)
 
