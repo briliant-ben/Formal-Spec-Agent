@@ -16,6 +16,7 @@ from protocol_lab.codegen import (
     integer,
     string_literals,
 )
+from protocol_lab.action_frames import action_frames
 from protocol_lab.ir import infer, load, model_files
 from protocol_lab.model_identity import model_hash
 
@@ -401,7 +402,9 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
            fast_dispatch=False, debug_names=False, shared_runtime=False, byte_var_caps=None,
            config_header=None):
     """Render `(header_text, source_text, metadata)` for an admitted Protocol IR model."""
-    admit(model)
+    admit(model, allow_locals=True)
+    public_events = model['events']
+    model = action_frames(model)
     if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', prefix):
         raise Unsupported(f'Invalid C symbol prefix: {prefix}')
     if config_header is not None:
@@ -972,7 +975,7 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             render_expr(r['guard'], ev)
             for act in r['actions']:
                 k, p = next(iter(act.items()))
-                if k == 'set':
+                if k in ('set', 'let'):
                     render_expr(p['value'], ev)
                 elif k in ('emit', 'emit_if'):
                     for val_e in p['fields'].values():
@@ -1806,14 +1809,14 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
     # Metadata tables
     ev_n = max(len(events), 1)
     c.append(f'static const uint8_t {pfx}_event_origin[{ev_n}] = {{ ' +
-             (', '.join('1U' if model['events'][e]['origin'] == 'timer' else '0U' for e in events) if events else '0U') + ' };')
+             (', '.join('1U' if public_events[e]['origin'] == 'timer' else '0U' for e in events) if events else '0U') + ' };')
     c.append(f'static const int {pfx}_event_nfields[{ev_n}] = {{ ' +
-             (', '.join(str(len(model['events'][e]['fields'])) for e in events) if events else '0') + ' };')
-    max_ef = max((len(model['events'][e]['fields']) for e in events), default=1)
+             (', '.join(str(len(public_events[e]['fields'])) for e in events) if events else '0') + ' };')
+    max_ef = max((len(public_events[e]['fields']) for e in events), default=1)
     c.append(f'static const uint8_t {pfx}_event_kinds[{ev_n}][{max(max_ef, 1)}] = {{')
     if events:
         for e in events:
-            row = [str(KINDS[k]) for k in model['events'][e]['fields'].values()] or ['0']
+            row = [str(KINDS[k]) for k in public_events[e]['fields'].values()] or ['0']
             c.append('    { ' + ', '.join(row) + ' },')
     else:
         c.append('    { 0 },')
@@ -2034,11 +2037,31 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         ev = r['event']
         rule_emits = sum(1 for a in r['actions'] if next(iter(a)) in ('emit', 'emit_if'))
         units = []
+        if any('let' in a for a in r['actions']):
+            count = len(public_events[ev]['fields'])
+            width = len(model['events'][ev]['fields'])
+            if width - count > 256:
+                raise Unsupported('Local frame exceeds 256 private slots')
+            lines = [f'    fsa_val_t frame[{width}] = {{0}};']
+            if count:
+                lines.append(f'    memcpy(frame, ev, {count}U * sizeof(*ev));')
+            lines.append('    ev = frame;')
+            units.append((False, tuple(lines), None, None))
         for act in r['actions']:
             k, p = next(iter(act.items()))
             ulines = []
             outlinable = True
-            if k == 'set':
+            if k == 'let':
+                outlinable = False
+                slot = p['slot']
+                rhs = exp(p['value'], ev)
+                if p['type'] == 'bytes':
+                    rhs = f'fsa_arena_copy(rt->arena, {rhs}, rt->byte_cap, rt->err)'
+                    ulines.append(f'    frame[{slot}].bytes = {rhs};')
+                else:
+                    ulines.append(f'    frame[{slot}].i64 = {rhs};')
+                ulines.append('    if (*rt->err) return 0;')
+            elif k == 'set':
                 name = p['var']
                 app_m = _match_bvar_append(p['value'], name, byte_cap) if name in byte_vars else None
                 pre_t = []

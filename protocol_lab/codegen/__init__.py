@@ -42,7 +42,7 @@ def string_literals(m):
         walk(r['guard'])
         for action in r['actions']:
             kind,p=next(iter(action.items()))
-            if kind=='set':walk(p['value'])
+            if kind in ('set','let'):walk(p['value'])
             elif kind in ('emit','emit_if'):
                 for e in p['fields'].values():walk(e)
             elif kind in ('arm','arm_if'):walk(p['delay_ms'])
@@ -55,7 +55,7 @@ def dynamic_text(m):
     return any('string' in e['fields'].values() for e in m['events'].values())
 
 
-def admit(m):
+def admit(m, *, allow_locals=False):
     validate(m)
     names=list(m['states'])+list(m['variables'])+list(m['events'])+list(m['timers'])+list(m['messages'])
     names += [r['id']for r in m['transitions']]+[i['id']for i in m['invariants']]+list(m['requirements'])
@@ -65,7 +65,8 @@ def admit(m):
     if any(not re.fullmatch(r'[A-Za-z0-9_.:-]+',n)for n in m['events']):raise Unsupported('Event name cannot be represented in line interface')
     if set(m)!={'ir_version','protocol','semantics','scope','states','initial_state','variables','events','timers','messages','requirements','transitions','invariants'}:
         raise Unsupported('Unknown model fields')
-    if m['ir_version']not in ('0.1','0.2','0.4','0.5','0.6')or m['semantics']!='flat-efsm-atomic-ordered-v1':
+    versions = ('0.1','0.2','0.4','0.5','0.6') + (('0.7',) if allow_locals else ())
+    if m['ir_version'] not in versions or m['semantics']!='flat-efsm-atomic-ordered-v1':
         raise Unsupported('Backend requires IR0.1/0.2/0.4/0.5/0.6 atomic ordered v1; clock-v3/rational unsupported')
     if dynamic_text(m):
         strings=string_literals(m)
@@ -92,6 +93,7 @@ def admit(m):
         if type(e)in (str,bool):return
         if type(e)is not dict:raise Unsupported('Unsupported literal')
         if set(e)in ({'var'},{'event'},{'state'},{'timer_active'}):return
+        if allow_locals and set(e)=={'local'}:return
         if set(e)=={'bytes'}:
             if len(e['bytes'])>BYTE_CAP:raise Unsupported('Byte literal exceeds native buffer capacity')
             return
@@ -105,7 +107,9 @@ def admit(m):
         expr(r['guard'])
         for a in r['actions']:
             k,p=next(iter(a.items()))
-            if k=='set':
+            if k=='let' and allow_locals:
+                expr(p['value'])
+            elif k=='set':
                 if set(p)!={'var','value'}:raise Unsupported('Extra assignment semantics')
                 expr(p['value'])
             elif k in ('emit','emit_if'):

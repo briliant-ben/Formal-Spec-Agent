@@ -25,4 +25,4 @@ readable and the proof scope of each Lean adapter explicit.
   Keep protocol-specific constructs out of the semantic core. Revisit a text
   frontend and separate optimization IR after testing a second protocol family.
 
-These decisions do not enable IR 0.7 or extend existing proof claims.
+See [IR 0.7](docs/ir07.md) for the implemented local bindings and proof boundaries.

@@ -10,7 +10,7 @@ HALF = MOD // 2
 POST_SEMANTICS = "flat-efsm-atomic-ordered-post-target-v2"
 CLOCK_SEMANTICS = "flat-efsm-atomic-ordered-clock-v3"
 POST_SEMANTICS_VERSIONS = (POST_SEMANTICS, CLOCK_SEMANTICS)
-DATA_VERSIONS = ("0.2", "0.3", "0.4", "0.5", "0.6")
+DATA_VERSIONS = ("0.2", "0.3", "0.4", "0.5", "0.6", "0.7")
 WIRE_OPS = {"bytes_pack8_mod", "bytes_pack16be_mod", "bytes_internet_checksum16"}
 READ_OPS = {"bytes_at_or_zero"}
 WORD32_OPS = {"bytes_pack32be_mod"}
@@ -58,7 +58,7 @@ def value_ok(value, kind):
     }.get(kind, lambda: False)()
 
 
-def infer(expr, model, event=None):
+def infer(expr, model, event=None, bindings=None):
     if type(expr) is bool:
         return "bool"
     if type(expr) is int:
@@ -66,6 +66,11 @@ def infer(expr, model, event=None):
     if type(expr) is str:
         return "string"
     require(type(expr) is dict, f"Invalid expression: {expr!r}")
+    if set(expr) == {"local"}:
+        name = expr["local"]
+        require(model["ir_version"] == "0.7" and type(name) is str
+                and bindings is not None and name in bindings, f"Unbound local: {name}")
+        return bindings[name]
     if set(expr) == {"seq"}:
         require(value_ok(expr["seq"], "seq32"), "Invalid seq32 literal")
         return "seq32"
@@ -97,12 +102,12 @@ def infer(expr, model, event=None):
     require(set(expr) == {"op", "args"} and type(expr["args"]) is list,
             "Unsupported expression shape")
     op, args = expr["op"], expr["args"]
-    require(op not in WIRE_OPS or model.get("ir_version") in ("0.4","0.5","0.6"), "Wire arithmetic requires IR 0.4/0.5/0.6")
-    require(op not in READ_OPS or model.get("ir_version") in ("0.5","0.6"), "Byte access requires IR 0.5/0.6")
-    require(op not in WORD32_OPS or model.get("ir_version") == "0.6", "Word32 packing requires IR 0.6")
+    require(op not in WIRE_OPS or model.get("ir_version") in ("0.4","0.5","0.6","0.7"), "Wire arithmetic requires IR 0.4/0.5/0.6")
+    require(op not in READ_OPS or model.get("ir_version") in ("0.5","0.6","0.7"), "Byte access requires IR 0.5/0.6")
+    require(op not in WORD32_OPS or model.get("ir_version") in ("0.6", "0.7"), "Word32 packing requires IR 0.6")
     require(op not in DATA_OPS or model.get("ir_version") in DATA_VERSIONS, "Data operators require IR 0.2")
     require(op not in RAT_OPS or model.get("ir_version") == "0.3", "Rational operators require IR 0.3")
-    types = [infer(x, model, event) for x in args]
+    types = [infer(x, model, event, bindings) for x in args]
     if op == "rat_scale":
         require(len(args) == 2 and type(args[1]) is dict and set(args[1]) == {"rat"}, "Rational scale requires a literal coefficient")
     if op == "ite":
@@ -160,9 +165,11 @@ def internet_checksum16(data):
     return 65535-total
 
 
-def evaluate(expr, machine, event=None):
+def evaluate(expr, machine, event=None, bindings=None):
     if type(expr) is not dict:
         return expr
+    if "local" in expr:
+        return bindings[expr["local"]]
     if "clock_ms" in expr:
         return machine.now_ms
     if "rat" in expr:
@@ -179,7 +186,7 @@ def evaluate(expr, machine, event=None):
         return machine.state == expr["state"]
     if "timer_active" in expr:
         return expr["timer_active"] in machine.timers
-    args = [evaluate(x, machine, event) for x in expr["args"]]
+    args = [evaluate(x, machine, event, bindings) for x in expr["args"]]
     return {
         "rat_from_int": lambda a: {"n": a, "d": 1},
         "rat_add": lambda a, b: rational_value(fraction(a) + fraction(b)),
@@ -220,8 +227,8 @@ def evaluate(expr, machine, event=None):
 
 def validate(model):
     require("extends" not in model, "Resolve model extension with load() before validation")
-    require(model.get("ir_version") in ("0.1", "0.2", "0.3", "0.4", "0.5", "0.6"), "Unsupported IR version")
-    require(model.get("ir_version") not in ("0.4","0.5","0.6") or model.get("semantics") == "flat-efsm-atomic-ordered-v1", "IR 0.4/0.5/0.6 currently requires atomic ordered v1")
+    require(model.get("ir_version") in ("0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7"), "Unsupported IR version")
+    require(model.get("ir_version") not in ("0.4","0.5","0.6","0.7") or model.get("semantics") == "flat-efsm-atomic-ordered-v1", "IR 0.4 through 0.7 require atomic ordered v1")
     require(model.get("semantics") in ("flat-efsm-atomic-ordered-v1", *POST_SEMANTICS_VERSIONS), "Unsupported semantics")
     require(model.get("semantics") != CLOCK_SEMANTICS or model["ir_version"] == "0.3", "Clock-v3 requires IR 0.3")
     states = model["states"]
@@ -261,36 +268,43 @@ def validate(model):
         require(rule["event"] in model["events"], "Unknown transition event")
         require(bool(rule["requirements"]) and all(r in requirements for r in rule["requirements"]), "Unknown requirement")
         require(infer(rule["guard"], model, rule["event"]) == "bool", "Non-boolean guard")
+        bindings = {}
         for action in rule["actions"]:
             require(len(action) == 1, "An action must have one operator")
             kind, arg = next(iter(action.items()))
-            if kind == "set":
+            if kind == "let":
+                require(model["ir_version"] == "0.7", "let requires IR 0.7")
+                require(type(arg) is dict and set(arg) == {"name", "value"}, "Invalid let shape")
+                name = arg["name"]
+                require(type(name) is str and name and name not in bindings, "Invalid or duplicate let name")
+                bindings[name] = infer(arg["value"], model, rule["event"], bindings)
+            elif kind == "set":
                 require(arg["var"] in model["variables"], "Unknown assignment target")
-                require(infer(arg["value"], model, rule["event"]) == model["variables"][arg["var"]]["type"], "Assignment type mismatch")
+                require(infer(arg["value"], model, rule["event"], bindings) == model["variables"][arg["var"]]["type"], "Assignment type mismatch")
             elif kind in ("emit", "emit_if"):
                 if kind == "emit_if":
                     require(model["semantics"] in POST_SEMANTICS_VERSIONS and model["ir_version"] in DATA_VERSIONS, "Conditional emit requires versioned post-target semantics")
                     require(set(arg) == {"when", "message", "fields"}, "Bad conditional emit shape")
-                    require(infer(arg["when"], model, rule["event"]) == "bool", "Conditional emit requires bool")
+                    require(infer(arg["when"], model, rule["event"], bindings) == "bool", "Conditional emit requires bool")
                 schema = model["messages"].get(arg["message"])
                 require(schema is not None, "Unknown message")
                 require(set(arg["fields"]) == set(schema["fields"]), "Message fields mismatch")
                 for field, expr in arg["fields"].items():
-                    require(infer(expr, model, rule["event"]) == schema["fields"][field], f"Message field type mismatch: {field}")
+                    require(infer(expr, model, rule["event"], bindings) == schema["fields"][field], f"Message field type mismatch: {field}")
             elif kind in ("arm", "arm_if"):
                 if kind == "arm_if":
                     require(model["ir_version"] in DATA_VERSIONS, "Conditional timers require IR 0.2")
                     require(set(arg) == {"when", "timer", "delay_ms"}, "Bad conditional arm shape")
-                    require(infer(arg["when"], model, rule["event"]) == "bool", "Conditional timer requires bool")
+                    require(infer(arg["when"], model, rule["event"], bindings) == "bool", "Conditional timer requires bool")
                 require(arg["timer"] in model["timers"], "Unknown timer")
-                require(infer(arg["delay_ms"], model, rule["event"]) == "int", "Bad timer duration type")
+                require(infer(arg["delay_ms"], model, rule["event"], bindings) == "int", "Bad timer duration type")
             elif kind == "cancel":
                 require(arg in model["timers"], "Unknown timer")
             elif kind == "cancel_if":
                 require(model["ir_version"] in DATA_VERSIONS, "Conditional timers require IR 0.2")
                 require(set(arg) == {"when", "timer"}, "Bad conditional cancel shape")
                 require(arg["timer"] in model["timers"], "Unknown timer")
-                require(infer(arg["when"], model, rule["event"]) == "bool", "Conditional timer requires bool")
+                require(infer(arg["when"], model, rule["event"], bindings) == "bool", "Conditional timer requires bool")
             else:
                 raise ModelError(f"Unsupported action: {kind}")
     invariant_ids = set()
@@ -412,23 +426,26 @@ class Machine:
         if timer:
             del self.timers[timer]
         emitted = []
+        bindings = {}
         for action in rule["actions"]:
             kind, arg = next(iter(action.items()))
-            if kind == "set":
-                self.values[arg["var"]] = copy.deepcopy(evaluate(arg["value"], self, event))
+            if kind == "let":
+                bindings[arg["name"]] = copy.deepcopy(evaluate(arg["value"], self, event, bindings))
+            elif kind == "set":
+                self.values[arg["var"]] = copy.deepcopy(evaluate(arg["value"], self, event, bindings))
             elif kind in ("emit", "emit_if"):
-                if kind == "emit_if" and not evaluate(arg["when"], self, event):
+                if kind == "emit_if" and not evaluate(arg["when"], self, event, bindings):
                     continue
-                emitted.append({"message": arg["message"], "fields": {k: copy.deepcopy(evaluate(v, self, event)) for k, v in arg["fields"].items()}})
+                emitted.append({"message": arg["message"], "fields": {k: copy.deepcopy(evaluate(v, self, event, bindings)) for k, v in arg["fields"].items()}})
             elif kind == "cancel":
                 self.timers.pop(arg, None)
             elif kind == "cancel_if":
-                if evaluate(arg["when"], self, event):
+                if evaluate(arg["when"], self, event, bindings):
                     self.timers.pop(arg["timer"], None)
             elif kind in ("arm", "arm_if"):
-                if kind == "arm_if" and not evaluate(arg["when"], self, event):
+                if kind == "arm_if" and not evaluate(arg["when"], self, event, bindings):
                     continue
-                delay = evaluate(arg["delay_ms"], self, event)
+                delay = evaluate(arg["delay_ms"], self, event, bindings)
                 require(type(delay) is int and delay > 0, "Timer duration must be positive")
                 self.timers[arg["timer"]] = self.now_ms + delay
         target = rule["to"]
