@@ -216,3 +216,5 @@ Difference and traceability. The separate [timed endpoint proof](docs/lean-timed
 checks all 335 raw firings, 18 guard conflict groups and dispatch contracts of
 the pinned TCP/IP model. Reachability coverage and C compiler correctness remain
 separate obligations.
+
+See [architecture decisions](ARCHITECTURE.md) and the [optional JSON DAG codec](docs/json-dag.md).

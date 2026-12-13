@@ -308,6 +308,8 @@ def model_files(path, seen=()):
     require(path not in seen, "Cyclic model extension")
     raw = json.loads(path.read_text())
     files = [path]
+    if "encoding" in raw and "extends" in raw:
+        raise ModelError("DAG overlays are unsupported")
     if "extends" in raw:
         require(type(raw["extends"]) is str, "Invalid model base path")
         require(not Path(raw["extends"]).is_absolute(), "Model base path must be relative")
@@ -320,6 +322,12 @@ def model_files(path, seen=()):
 def load(path):
     files = model_files(path)
     model = json.loads(files[-1].read_text())
+    if "encoding" in model:
+        from .json_dag import decode
+        try:
+            model = decode(model)
+        except ValueError as exc:
+            raise ModelError(str(exc)) from exc
     for source in reversed(files[:-1]):
         overlay = json.loads(source.read_text())
         require(overlay.get("ir_version") in DATA_VERSIONS, "Model extension requires a data IR version")
