@@ -3,6 +3,9 @@ import sys
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ('lean-check', 'lean-verify') and '--protocol' in sys.argv[2:]:
+        from .lean_protocol import main as protocol
+        return protocol(sys.argv[2:], verify=sys.argv[1] == 'lean-verify')
     if len(sys.argv) > 1 and sys.argv[1] == 'lean-timed-check':
         from .lean_timed_check import main as timed
         return timed(sys.argv[2:])
