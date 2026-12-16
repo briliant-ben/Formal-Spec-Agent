@@ -33,6 +33,12 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == 'system-codegen':
         from .system_codegen import main as system_codegen
         return system_codegen(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == 'nfr-check':
+        from .nfr_static import main as nfr_check
+        return nfr_check(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == 'bounds-cert':
+        from .lean_bounds_cert import main as bounds_cert
+        return bounds_cert(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == 'campaign':
         from .campaign import main as campaign
         return campaign(sys.argv[2:])

@@ -293,6 +293,24 @@ static inline int64_t fsa_rt_mul(const fsa_rt_ctx_t *rt, int64_t a, int64_t b) {
 #else
 FSA_RT_DECL int64_t fsa_rt_mul(const fsa_rt_ctx_t *rt, int64_t a, int64_t b);
 #endif
+#ifdef FSA_STRICT
+#define fsa_rt_add_cert(rt, a, b) fsa_rt_add((rt), (a), (b))
+#define fsa_rt_sub_cert(rt, a, b) fsa_rt_sub((rt), (a), (b))
+#define fsa_rt_mul_cert(rt, a, b) fsa_rt_mul((rt), (a), (b))
+#else
+static inline int64_t fsa_rt_add_cert(const fsa_rt_ctx_t *rt, int64_t a, int64_t b) {
+    (void)rt;
+    return a + b;
+}
+static inline int64_t fsa_rt_sub_cert(const fsa_rt_ctx_t *rt, int64_t a, int64_t b) {
+    (void)rt;
+    return a - b;
+}
+static inline int64_t fsa_rt_mul_cert(const fsa_rt_ctx_t *rt, int64_t a, int64_t b) {
+    (void)rt;
+    return a * b;
+}
+#endif
 FSA_RT_DECL fsa_slice_t fsa_rt_slice(const fsa_rt_ctx_t *rt, fsa_slice_t a, int64_t offset, int64_t count);
 FSA_RT_DECL int64_t fsa_rt_at(const fsa_rt_ctx_t *rt, fsa_slice_t a, int64_t offset);
 FSA_RT_DECL int64_t fsa_rt_u16be(const fsa_rt_ctx_t *rt, fsa_slice_t a, int64_t offset);

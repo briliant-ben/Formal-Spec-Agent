@@ -274,7 +274,7 @@ def _expr_refs_var(node, var_name):
     return False
 
 
-def _match_bvar_append(node, var_name, byte_cap):
+def _match_bvar_append_core(node, var_name, byte_cap):
     """Match `bytes_slice(bytes_concat(var(v), rhs), 0, K)` or `bytes_concat(var(v), rhs)`."""
     if not isinstance(node, dict):
         return None
@@ -297,6 +297,26 @@ def _match_bvar_append(node, var_name, byte_cap):
     if _expr_refs_var(rhs, var_name):
         return None
     return (rhs, max_k)
+
+
+def _match_bvar_append(node, var_name, byte_cap):
+    """Match direct or conditional `bvar` append, returning `(cond_or_None, rhs, max_k)`."""
+    core = _match_bvar_append_core(node, var_name, byte_cap)
+    if core is not None:
+        return (None, core[0], core[1])
+    if isinstance(node, dict) and node.get('op') == 'ite':
+        cond, t_br, f_br = node['args']
+        is_self_f = isinstance(f_br, dict) and set(f_br) == {'var'} and f_br['var'] == var_name
+        is_self_t = isinstance(t_br, dict) and set(t_br) == {'var'} and t_br['var'] == var_name
+        if is_self_f:
+            ct = _match_bvar_append_core(t_br, var_name, byte_cap)
+            if ct is not None:
+                return (cond, ct[0], ct[1])
+        elif is_self_t:
+            cf = _match_bvar_append_core(f_br, var_name, byte_cap)
+            if cf is not None:
+                return ({'op': 'not', 'args': [cond]}, cf[0], cf[1])
+    return None
 
 
 def _match_sub_if_ge(node):
@@ -339,8 +359,8 @@ def _match_pow2_mod_chain(node):
     return (cur, c0 - 1)
 
 
-def _expr_int_bounds(e):
-    """Return conservative unconditional `(lo, hi)` bounds within `[-2^62, 2^62]`, or None."""
+def _expr_int_bounds(e, var_bounds=None):
+    """Return conservative `(lo, hi)` bounds within `[-2^62, 2^62]`, or None."""
     if type(e) is bool:
         return (0, 1)
     if type(e) is int:
@@ -349,6 +369,11 @@ def _expr_int_bounds(e):
         return None
     if 'seq' in e:
         return (0, 0xFFFFFFFF)
+    if var_bounds is not None and set(e) == {'var'} and e['var'] in var_bounds:
+        lo, hi = var_bounds[e['var']]
+        if -_OVF_FREE_LIM <= lo and hi <= _OVF_FREE_LIM:
+            return (lo, hi)
+        return None
     if 'op' not in e:
         return None
     op = e['op']
@@ -356,6 +381,13 @@ def _expr_int_bounds(e):
     if op in ('bytes_len', 'bytes_internet_checksum16'):
         return (0, 65535)
     if op == 'bytes_at_or_zero':
+        a0, a1 = args
+        idx_c = _fold_eval_const(a1, 65535) if isinstance(a1, dict) else a1
+        if (isinstance(a0, dict) and a0.get('op') == 'bytes_pack16be_mod'
+                and type(idx_c) is int and idx_c == 0):
+            bx = _expr_int_bounds(a0['args'][0], var_bounds)
+            if bx is not None and 0 <= bx[0] and bx[1] <= 65535:
+                return (bx[0] >> 8, bx[1] >> 8)
         return (0, 255)
     if op in ('seq_distance', 'seq_add'):
         return (0, 0xFFFFFFFF)
@@ -367,11 +399,11 @@ def _expr_int_bounds(e):
             return (0, pm[1])
         sg = _match_sub_if_ge(e)
         if sg is not None:
-            ba = _expr_int_bounds(sg[0])
+            ba = _expr_int_bounds(sg[0], var_bounds)
             if ba is not None and ba[0] >= 0:
                 c = sg[1]
                 return (0, max(ba[1] - c, c - 1))
-    bs = [_expr_int_bounds(a) for a in args]
+    bs = [_expr_int_bounds(a, var_bounds) for a in args]
     if op == 'min':
         if bs[0] is not None and bs[1] is not None:
             return (min(bs[0][0], bs[1][0]), min(bs[0][1], bs[1][1]))
@@ -399,9 +431,21 @@ def _expr_int_bounds(e):
     return None
 
 
+def _collect_var_refs(node):
+    if isinstance(node, dict):
+        if set(node) == {'var'}:
+            return {node['var']}
+        if 'op' in node:
+            out = set()
+            for a in node['args']:
+                out |= _collect_var_refs(a)
+            return out
+    return set()
+
+
 def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DEFAULT_ARENA_CAP,
            fast_dispatch=False, debug_names=False, shared_runtime=False, byte_var_caps=None,
-           config_header=None):
+           config_header=None, cert_var_bounds=None, cert_invariants=None):
     """Render `(header_text, source_text, metadata)` for an admitted Protocol IR model."""
     admit(model, allow_locals=True)
     public_events = model['events']
@@ -418,6 +462,20 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
         raise Unsupported(f'byte_cap must be 1..{MAX_BYTE_CAP}')
     if arena_cap < 512:
         raise Unsupported('arena_cap must be >= 512 bytes')
+
+    elision_log = {}
+
+    def _record_cert_elision(op_name, expr_node, event_name):
+        eid = (id(expr_node), event_name)
+        if eid in elision_log:
+            return
+        refs = sorted(v for v in _collect_var_refs(expr_node) if cert_var_bounds and v in cert_var_bounds)
+        invs = sorted({
+            inv
+            for v in refs
+            for inv in (cert_invariants or {}).get(v, ())
+        })
+        elision_log[eid] = {'op': op_name, 'vars': refs, 'invariants': invs}
 
     pfx = prefix.lower()
     PFX = prefix.upper()
@@ -956,6 +1014,9 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             if _expr_int_bounds(e) is not None:
                 op_ch = {'add': '+', 'sub': '-', 'mul': '*'}[op]
                 return f'({args[0]} {op_ch} {args[1]})'
+            if cert_var_bounds and _expr_int_bounds(e, cert_var_bounds) is not None:
+                _record_cert_elision(op, e, event)
+                return {'add': 'fsa_rt_add_cert', 'sub': 'fsa_rt_sub_cert', 'mul': 'fsa_rt_mul_cert'}[op] + f'(rt, {args[0]}, {args[1]})'
             return {'add': 'fsa_rt_add', 'sub': 'fsa_rt_sub', 'mul': 'fsa_rt_mul'}[op] + f'(rt, {args[0]}, {args[1]})'
 
         def render_expr(e, event=None):
@@ -1125,6 +1186,9 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             if op_tag in ('add_nf', 'sub_nf', 'mul_nf'):
                 op_ch = {'add_nf': '+', 'sub_nf': '-', 'mul_nf': '*'}[op_tag]
                 return f'({args_c[0]} {op_ch} {args_c[1]})'
+            if op_tag in ('add_cert', 'sub_cert', 'mul_cert'):
+                fn = {'add_cert': 'fsa_rt_add_cert', 'sub_cert': 'fsa_rt_sub_cert', 'mul_cert': 'fsa_rt_mul_cert'}[op_tag]
+                return f'{fn}(rt, {args_c[0]}, {args_c[1]})'
             return {'add': 'fsa_rt_add', 'sub': 'fsa_rt_sub', 'mul': 'fsa_rt_mul'}[op_tag] + f'(rt, {args_c[0]}, {args_c[1]})'
 
         def plain_leaf_c(e, event):
@@ -1251,6 +1315,9 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 op_tag = 'bytes_eq' if op == 'eq' else 'bytes_ne'
             elif op in ('add', 'sub', 'mul') and _expr_int_bounds(e) is not None:
                 op_tag = f'{op}_nf'
+            elif op in ('add', 'sub', 'mul') and cert_var_bounds and _expr_int_bounds(e, cert_var_bounds) is not None:
+                _record_cert_elision(op, e, event)
+                op_tag = f'{op}_cert'
             ctype = 'fsa_slice_t' if infer(e, model, event) == 'bytes' else 'int64_t'
             ec = apply_strict_op(op_tag, [x[3] for x in ch])
             return (ctype, op_tag, ch, ec, 1 + sum(x[4] for x in ch), e, event)
@@ -2070,10 +2137,36 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                 app_m = _match_bvar_append(p['value'], name, byte_cap) if name in byte_vars else None
                 pre_t = []
                 if app_m is not None:
-                    rhs_node, max_k = app_m
-                    val_c = render_val_with_tmpl(rhs_node, ev, pre_t, '        ', 's')
+                    cond_node, rhs_node, max_k = app_m
                     bi = byte_vars.index(name)
-                    stmt = f'fsa_rt_bvar_append(rt, {pfx}_bvar_ptr(m, {bi}), &m->blen[{bi}], {pfx}_bvar_cap({bi}), {val_c}, UINT16_C({max_k}));'
+                    if cond_node is None:
+                        val_c = render_val_with_tmpl(rhs_node, ev, pre_t, '        ', 's')
+                        stmt = f'fsa_rt_bvar_append(rt, {pfx}_bvar_ptr(m, {bi}), &m->blen[{bi}], {pfx}_bvar_cap({bi}), {val_c}, UINT16_C({max_k}));'
+                        if pre_t:
+                            ulines.append('    {')
+                            ulines.extend(pre_t)
+                            ulines.append(f'        {stmt}')
+                            ulines.append('    }')
+                        else:
+                            ulines.append(f'    {stmt}')
+                    else:
+                        cond_c = render_val_with_tmpl(cond_node, ev, pre_t, '        ', 'sc')
+                        pre_rhs = []
+                        val_c = render_val_with_tmpl(rhs_node, ev, pre_rhs, '            ', 's')
+                        stmt = f'fsa_rt_bvar_append(rt, {pfx}_bvar_ptr(m, {bi}), &m->blen[{bi}], {pfx}_bvar_cap({bi}), {val_c}, UINT16_C({max_k}));'
+                        if pre_t:
+                            ulines.append('    {')
+                            ulines.extend(pre_t)
+                            ulines.append(f'        if ({cond_c}) {{')
+                            ulines.extend(pre_rhs)
+                            ulines.append(f'            {stmt}')
+                            ulines.append('        }')
+                            ulines.append('    }')
+                        else:
+                            ulines.append(f'    if ({cond_c}) {{')
+                            ulines.extend(pre_rhs)
+                            ulines.append(f'        {stmt}')
+                            ulines.append('    }')
                 else:
                     val_c = render_val_with_tmpl(p['value'], ev, pre_t, '        ', 's')
                     if name in byte_vars:
@@ -2082,13 +2175,13 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
                     else:
                         si = scalar_vars.index(name)
                         stmt = f'm->v[{si}] = {val_c};'
-                if pre_t:
-                    ulines.append('    {')
-                    ulines.extend(pre_t)
-                    ulines.append(f'        {stmt}')
-                    ulines.append('    }')
-                else:
-                    ulines.append(f'    {stmt}')
+                    if pre_t:
+                        ulines.append('    {')
+                        ulines.extend(pre_t)
+                        ulines.append(f'        {stmt}')
+                        ulines.append('    }')
+                    else:
+                        ulines.append(f'    {stmt}')
             elif k in ('emit', 'emit_if'):
                 indent = '    '
                 if k == 'emit_if':
@@ -3409,6 +3502,8 @@ def render(model, *, prefix='fsa_proto', byte_cap=DEFAULT_BYTE_CAP, arena_cap=DE
             1 for k, r in buckets_se.items()
             if _partition_rules(r, constraints_by_rule, set())[0] == 'switch'
         ),
+        'proof_elided_ops': len(elision_log),
+        'elisions': list(elision_log.values()),
     }
     return '\n'.join(h), '\n'.join(c), meta
 

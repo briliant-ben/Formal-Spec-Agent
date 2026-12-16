@@ -11,6 +11,7 @@ from protocol_lab.ir import load
 
 from . import codegen_lib
 from .interfaces import check_interfaces
+from .lean_bounds_cert import cert_var_bounds_for_module, verify_bounds_cert
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = 'fsa-system-v1'
@@ -1435,17 +1436,49 @@ def render_system(recipe: dict, recipe_dir: Path, *, prefix: str = None, fast_di
     return '\n'.join(h), '\n'.join(c), modules, mod_order
 
 
-def generate_system(recipe_file, out_dir, *, prefix=None, fast_dispatch=True, debug_names=False):
+def generate_system(recipe_file, out_dir, *, prefix=None, fast_dispatch=True, debug_names=False,
+                    bounds_cert_file=None, nfr_file=None, formal_framework_file=None):
     recipe_file = Path(recipe_file).resolve()
     out_dir = Path(out_dir).resolve()
     if out_dir.exists():
         raise ValueError(f'Fresh output directory required: {out_dir}')
     recipe = json.loads(recipe_file.read_text(encoding='utf-8'))
+
+    bounds_cert = None
+    bounds_cert_sha = None
+    elision_enabled = True
+    headroom_override = None
+    if nfr_file is not None:
+        from .nfr_spec import load_nfr_spec
+        nfr_data, _, _, _ = load_nfr_spec(Path(nfr_file))
+        ctrls = nfr_data.get('codegen_controls', {})
+        if 'fast_dispatch' in ctrls:
+            fast_dispatch = bool(ctrls['fast_dispatch'])
+        if 'proof_carrying_elision' in ctrls:
+            elision_enabled = bool(ctrls['proof_carrying_elision'])
+        if 'concat_headroom_bytes' in ctrls:
+            headroom_override = int(ctrls['concat_headroom_bytes'])
+
+    if bounds_cert_file is not None and elision_enabled:
+        bpath = Path(bounds_cert_file).resolve()
+        bounds_cert = json.loads(bpath.read_text(encoding='utf-8'))
+        verify_bounds_cert(bounds_cert, recipe_file, formal_framework_json=formal_framework_file)
+        bounds_cert_sha = _sha256(bpath)
+
     sys_pfx = (prefix or recipe.get('system_name', 'fsa_system')).lower()
     h_text, c_text, modules, mod_order = render_system(
         recipe, recipe_file.parent, prefix=sys_pfx,
         fast_dispatch=fast_dispatch, debug_names=debug_names,
     )
+    if headroom_override is not None and headroom_override != 64:
+        marker = '#include "fsa_lib_runtime.h"'
+        hr_block = (
+            '#ifndef FSA_CONCAT_HEADROOM\n'
+            f'#define FSA_CONCAT_HEADROOM {headroom_override}U\n'
+            '#endif\n'
+            + marker
+        )
+        h_text = h_text.replace(marker, hr_block, 1)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     outputs = {}
@@ -1455,19 +1488,26 @@ def generate_system(recipe_file, out_dir, *, prefix=None, fast_dispatch=True, de
 
     config_header = recipe.get('config_header')
     mod_meta = {}
+    elision_details = {}
+    total_elided = 0
     for mid in mod_order:
         mp = modules[mid]
+        vbounds, vinvs = ({}, {})
+        if bounds_cert is not None:
+            vbounds, vinvs = cert_var_bounds_for_module(bounds_cert, mid)
         mh, mc, meta = codegen_lib.render(
             mp['model'], prefix=mp['prefix'], byte_cap=mp['byte_cap'],
             arena_cap=mp['arena_cap'], fast_dispatch=fast_dispatch, debug_names=debug_names,
             shared_runtime=True, byte_var_caps=mp['byte_var_caps'],
             config_header=config_header,
+            cert_var_bounds=vbounds or None,
+            cert_invariants=vinvs or None,
         )
         (out_dir / f'{mp["prefix"]}.h').write_text(mh, encoding='utf-8')
         (out_dir / f'{mp["prefix"]}.c').write_text(mc, encoding='utf-8')
         outputs[f'{mp["prefix"]}.h'] = _sha256(out_dir / f'{mp["prefix"]}.h')
         outputs[f'{mp["prefix"]}.c'] = _sha256(out_dir / f'{mp["prefix"]}.c')
-        mod_meta[mid] = {
+        entry = {
             'model': mp['model_rel'],
             'model_sha256': mp['sha256'],
             'prefix': mp['prefix'],
@@ -1476,6 +1516,12 @@ def generate_system(recipe_file, out_dir, *, prefix=None, fast_dispatch=True, de
             'rules': meta['rules'],
             'shared_helpers': meta['shared_helpers'],
         }
+        if bounds_cert is not None:
+            entry['proof_elided_ops'] = meta['proof_elided_ops']
+            total_elided += meta['proof_elided_ops']
+            if meta['elisions']:
+                elision_details[mid] = meta['elisions']
+        mod_meta[mid] = entry
 
     (out_dir / f'{sys_pfx}.h').write_text(h_text, encoding='utf-8')
     (out_dir / f'{sys_pfx}.c').write_text(c_text, encoding='utf-8')
@@ -1491,6 +1537,10 @@ def generate_system(recipe_file, out_dir, *, prefix=None, fast_dispatch=True, de
         'modules': mod_meta,
         'outputs': outputs,
     }
+    if bounds_cert_sha is not None:
+        manifest['bounds_cert_sha256'] = bounds_cert_sha
+        manifest['proof_elided_ops_total'] = total_elided
+        manifest['elision_report'] = elision_details
     (out_dir / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
     return manifest
 
@@ -1504,12 +1554,17 @@ def main(argv=None):
     grp.add_argument('--fast-dispatch', action='store_true')
     grp.add_argument('--strict-dispatch', action='store_true')
     p.add_argument('--debug-names', action='store_true')
+    p.add_argument('--bounds-cert', type=Path, default=None)
+    p.add_argument('--nfr', type=Path, default=None)
+    p.add_argument('--formal-framework', type=Path, default=None)
     a = p.parse_args(argv)
     fast = not a.strict_dispatch
     try:
         res = generate_system(
             a.recipe, a.out, prefix=a.prefix,
             fast_dispatch=fast, debug_names=a.debug_names,
+            bounds_cert_file=a.bounds_cert, nfr_file=a.nfr,
+            formal_framework_file=a.formal_framework,
         )
         print(json.dumps(res))
         return 0
