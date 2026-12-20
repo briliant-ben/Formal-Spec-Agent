@@ -36,6 +36,12 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == 'nfr-check':
         from .nfr_static import main as nfr_check
         return nfr_check(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == 'tv-frontend':
+        from .tv_c_frontend import main as tv_frontend
+        return tv_frontend(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == 'tv-inventory':
+        from .tv_inventory import main as tv_inventory
+        return tv_inventory(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == 'bounds-cert':
         from .lean_bounds_cert import main as bounds_cert
         return bounds_cert(sys.argv[2:])
