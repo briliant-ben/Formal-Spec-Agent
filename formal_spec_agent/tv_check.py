@@ -314,6 +314,188 @@ def _count_inv_conjuncts(model: dict[str, Any]) -> int:
     return sum(_count_and_conjuncts(inv['assert']) for inv in invs)
 
 
+INT64_MIN = -9223372036854775808
+INT64_MAX = 9223372036854775807
+
+
+def _extract_inv_bounds(model: dict[str, Any], var_names: list[str]) -> dict[int, tuple[int | None, int | None]]:
+    """Extract simple conservative [lo, hi] integer bounds from IR invariants."""
+    bounds: dict[int, tuple[int | None, int | None]] = {i: (None, None) for i in range(len(var_names))}
+
+    def _update(slot: int, lo: int | None = None, hi: int | None = None) -> None:
+        cur_lo, cur_hi = bounds[slot]
+        if lo is not None:
+            cur_lo = lo if cur_lo is None else max(cur_lo, lo)
+        if hi is not None:
+            cur_hi = hi if cur_hi is None else min(cur_hi, hi)
+        bounds[slot] = (cur_lo, cur_hi)
+
+    def _walk(expr: Any) -> None:
+        if not isinstance(expr, dict):
+            return
+        op = expr.get('op')
+        args = expr.get('args', [])
+        if op == 'and':
+            for a in args:
+                _walk(a)
+            return
+        if op in ('ge', 'le', 'gt', 'lt', 'eq') and len(args) == 2:
+            a, b = args
+            if isinstance(a, dict) and 'var' in a and isinstance(b, int) and not isinstance(b, bool):
+                if a['var'] in var_names:
+                    s = var_names.index(a['var'])
+                    if op == 'ge':
+                        _update(s, lo=b)
+                    elif op == 'gt':
+                        _update(s, lo=b + 1)
+                    elif op == 'le':
+                        _update(s, hi=b)
+                    elif op == 'lt':
+                        _update(s, hi=b - 1)
+                    elif op == 'eq':
+                        _update(s, lo=b, hi=b)
+            elif isinstance(b, dict) and 'var' in b and isinstance(a, int) and not isinstance(a, bool):
+                if b['var'] in var_names:
+                    s = var_names.index(b['var'])
+                    if op == 'le':
+                        _update(s, lo=a)
+                    elif op == 'lt':
+                        _update(s, lo=a + 1)
+                    elif op == 'ge':
+                        _update(s, hi=a)
+                    elif op == 'gt':
+                        _update(s, hi=a - 1)
+                    elif op == 'eq':
+                        _update(s, lo=a, hi=a)
+
+    for inv in model.get('invariants', []):
+        _walk(inv.get('assert'))
+    return bounds
+
+
+def _apply_guard_bounds(guard: Any, var_names: list[str], bounds: dict[int, tuple[int | None, int | None]]) -> dict[int, tuple[int | None, int | None]]:
+    out = dict(bounds)
+
+    def _upd(slot: int, lo: int | None = None, hi: int | None = None) -> None:
+        clo, chi = out[slot]
+        if lo is not None:
+            clo = lo if clo is None else max(clo, lo)
+        if hi is not None:
+            chi = hi if chi is None else min(chi, hi)
+        out[slot] = (clo, chi)
+
+    def _walk(expr: Any, pos: bool) -> None:
+        if not isinstance(expr, dict):
+            return
+        op = expr.get('op')
+        args = expr.get('args', [])
+        if op == 'not' and len(args) == 1:
+            _walk(args[0], not pos)
+            return
+        if op == 'and' and pos:
+            for a in args:
+                _walk(a, True)
+            return
+        if op == 'or' and not pos:
+            for a in args:
+                _walk(a, False)
+            return
+        if op in ('ge', 'le', 'gt', 'lt', 'eq') and len(args) == 2:
+            a, b = args
+            if isinstance(a, dict) and 'var' in a and isinstance(b, int) and not isinstance(b, bool) and a['var'] in var_names:
+                s = var_names.index(a['var'])
+                eff = op if pos else {'ge': 'lt', 'gt': 'le', 'le': 'gt', 'lt': 'ge', 'eq': 'ne'}[op]
+                if eff == 'ge':
+                    _upd(s, lo=b)
+                elif eff == 'gt':
+                    _upd(s, lo=b + 1)
+                elif eff == 'le':
+                    _upd(s, hi=b)
+                elif eff == 'lt':
+                    _upd(s, hi=b - 1)
+                elif eff == 'eq':
+                    _upd(s, lo=b, hi=b)
+
+    _walk(guard, True)
+    return out
+
+
+def _detect_rule_overflow_conds(
+    model: dict[str, Any],
+    var_names: list[str],
+) -> dict[int, list[dict[str, Any]]]:
+    """Identify rules with integer add/sub whose IR bounds do not guarantee signed 64-bit safety."""
+    inv_bounds = _extract_inv_bounds(model, var_names)
+    risks: dict[int, list[dict[str, Any]]] = {}
+
+    def _interval(expr: Any, env: dict[int, tuple[int | None, int | None]]) -> tuple[int | None, int | None]:
+        if isinstance(expr, int) and not isinstance(expr, bool):
+            return (expr, expr)
+        if isinstance(expr, dict) and 'var' in expr and expr['var'] in var_names:
+            return env.get(var_names.index(expr['var']), (None, None))
+        if isinstance(expr, dict) and expr.get('op') in ('add', 'sub'):
+            l0, l1 = _interval(expr['args'][0], env)
+            r0, r1 = _interval(expr['args'][1], env)
+            if expr['op'] == 'add':
+                lo = None if (l0 is None or r0 is None) else l0 + r0
+                hi = None if (l1 is None or r1 is None) else l1 + r1
+            else:
+                lo = None if (l0 is None or r1 is None) else l0 - r1
+                hi = None if (l1 is None or r0 is None) else l1 - r0
+            return (lo, hi)
+        return (None, None)
+
+    def _in_i64(iv: tuple[int | None, int | None]) -> bool:
+        lo, hi = iv
+        return lo is not None and hi is not None and lo >= INT64_MIN and hi <= INT64_MAX
+
+    def _expr_lean(expr: Any, state_expr: str) -> str:
+        if isinstance(expr, int) and not isinstance(expr, bool):
+            return _lean_int(expr)
+        if isinstance(expr, dict) and 'var' in expr:
+            return f'({state_expr}).vars {var_names.index(expr["var"])}'
+        if isinstance(expr, dict) and expr.get('op') == 'add':
+            return f'(({_expr_lean(expr["args"][0], state_expr)}) + ({_expr_lean(expr["args"][1], state_expr)}))'
+        if isinstance(expr, dict) and expr.get('op') == 'sub':
+            return f'(({_expr_lean(expr["args"][0], state_expr)}) - ({_expr_lean(expr["args"][1], state_expr)}))'
+        raise TVCheckError(f'Unsupported expr in overflow condition: {expr}')
+
+    for ri, r in enumerate(model.get('transitions', [])):
+        env = _apply_guard_bounds(r.get('guard'), var_names, inv_bounds)
+        cur_state = '{ c with nowMs := nowMs }'
+        r_risks: list[dict[str, Any]] = []
+        for ai, act in enumerate(r.get('actions', [])):
+            if 'set' not in act:
+                continue
+            slot = var_names.index(act['set']['var'])
+            val = act['set']['value']
+            if isinstance(val, dict) and val.get('op') in ('add', 'sub'):
+                iv = _interval(val, env)
+                if not _in_i64(iv):
+                    op = val['op']
+                    r_risks.append({
+                        'rule_index': ri,
+                        'rule_id': r.get('id', f'rule_{ri}'),
+                        'stmt_index': ai,
+                        'target_var': var_names[slot],
+                        'target_slot': slot,
+                        'op': op,
+                        'op_sym': '+' if op == 'add' else '-',
+                        'lhs_lean': _expr_lean(val['args'][0], cur_state),
+                        'rhs_lean': _expr_lean(val['args'][1], cur_state),
+                        'interval': list(iv),
+                    })
+                    env[slot] = (INT64_MIN, INT64_MAX)
+                else:
+                    env[slot] = iv
+            else:
+                env[slot] = _interval(val, env)
+            cur_state = f'(setCVar {cur_state} {slot} {_expr_lean(val, cur_state)})'
+        if r_risks:
+            risks[ri] = r_risks
+    return risks
+
+
 def _render_lean_proof_file(
     *,
     model: dict[str, Any],
@@ -321,6 +503,7 @@ def _render_lean_proof_file(
     modes: list[str],
     parsed_by_mode: dict[str, dict[str, Any]],
     cert_site_records: list[dict[str, Any]],
+    rule_overflow_conds: dict[int, list[dict[str, Any]]] | None = None,
 ) -> tuple[str, list[str]]:
     states = list(model['states'])
     events = list(model['events'].keys())
@@ -330,6 +513,8 @@ def _render_lean_proof_file(
     num_events = len(events)
     rules = model['transitions']
     n_inv_conjuncts = _count_inv_conjuncts(model)
+    rule_ovf = rule_overflow_conds if rule_overflow_conds is not None else _detect_rule_overflow_conds(model, var_names)
+    has_ovf_risks = bool(rule_ovf)
 
     approved_exprs = [f'Approved.{m}' for m in re.findall(r'^def (e\d+)\b', approved_src, re.MULTILINE)]
     approved_rules = [f'Approved.{m}' for m in re.findall(r'^def (rule_\d+)\b', approved_src, re.MULTILINE)]
@@ -417,15 +602,15 @@ def _render_lean_proof_file(
             )
         return out
 
-    def _unpack_hg_lines(ind: str, ri: int, hg_var: str = 'hg') -> list[str]:
+    def _unpack_hg_lines(ind: str, ri: int, hg_var: str = 'hg', out_var: str = 'hg0') -> list[str]:
         return [
-            f'{ind}have hg_s := {hg_var}',
+            f'{ind}have {out_var}_s := {hg_var}',
             f'{ind}simp [Approved.rule_{ri}, {ir_simp_prefix}'
             f'FormalSpecAgent.TypedMachine.eval, FormalSpecAgent.TypedMachine.context, '
             f'FormalSpecAgent.TypedIR.eval, FormalSpecAgent.TypedIR.getValue, '
-            f'equalValue_int_eq, equalValue_int_ne] at hg_s',
-            f'{ind}try dsimp only [FormalSpecAgent.TypedIR.Value] at hg_s',
-            f'{ind}have hg0 := by first | exact of_decide_eq_false hg_s | exact of_decide_eq_true hg_s | exact of_not_decide_false _ hg_s | exact of_not_decide_true _ hg_s | exact hg_s',
+            f'equalValue_int_eq, equalValue_int_ne] at {out_var}_s',
+            f'{ind}try dsimp only [FormalSpecAgent.TypedIR.Value] at {out_var}_s',
+            f'{ind}have {out_var} := by first | exact of_decide_eq_false {out_var}_s | exact of_decide_eq_true {out_var}_s | exact of_not_decide_false _ {out_var}_s | exact of_not_decide_true _ {out_var}_s | exact {out_var}_s',
         ]
 
     def _emit_inv_list_ok(ind: str, cfg_n: str, mod_n: str, c_state_expr: str, inv_exprs: list[dict[str, Any]], lemma_name: str, extra_hyps: str = '') -> list[str]:
@@ -493,6 +678,8 @@ def _render_lean_proof_file(
         guard_holds: bool,
         has_guard_hyp: bool,
         eq_goal_mode: bool = False,
+        extra_hg_vars: list[str] | None = None,
+        overflow_fail: bool = False,
     ) -> list[str]:
         tables = parsed_mode['tables']
         bodies = parsed_mode['parsed_bodies']
@@ -502,7 +689,8 @@ def _render_lean_proof_file(
         check_conflicts = int(parsed_mode['build_config']['macros'].get(f'{parsed_mode["module_prefix"].upper()}_CHECK_CONFLICTS', 0)) != 0
         check_invs = int(parsed_mode['build_config']['macros'].get(f'{parsed_mode["module_prefix"].upper()}_CHECK_INVARIANTS', 0)) != 0
         atomic_rb = int(parsed_mode['build_config']['macros'].get(f'{parsed_mode["module_prefix"].upper()}_ATOMIC_ROLLBACK', 0)) != 0
-        hg_extra = ', hg0' if has_guard_hyp else ''
+        all_hgs = (['hg0'] if has_guard_hyp else []) + list(extra_hg_vars or [])
+        hg_extra = (', ' + ', '.join(all_hgs)) if all_hgs else ''
 
         out: list[str] = [
             f'{ind}have hst_c : c.state = {si} := by rw [hrel.1, hsi{si}]',
@@ -516,39 +704,78 @@ def _render_lean_proof_file(
             )
             acts = bodies['run_action']['actions'][ai]
             lean_acts = _lean_assign_list(acts)
-            out.append(
-                f'{ind}have hact : evalRunAction {cfg_n} {mod_n} {{ state := {si}, nowMs := nowMs, vars := c.vars }} FSA_OK {ai} {to_st} = some (true, {post_c}, FSA_OK) := by'
-            )
-            out.append(f'{ind}  unfold evalRunAction')
-            out.append(f'{ind}  have hacts : {mod_n}.actions[{ai}]? = some {lean_acts} := rfl')
-            out.append(f'{ind}  rw [hacts]; dsimp only')
-            if acts:
+            def _emit_stmt_arith_rws(r_ind: str, is_ovf_fail: bool) -> None:
+                sa_flag = parsed_mode['build_config']['macros'].get('FSA_STRICT') != 'UNDEFINED' and int(parsed_mode['build_config']['macros'].get('FSA_STRICT', 0)) != 0
+                out.append(f'{r_ind}have hsa : {cfg_n}.strictArith = {"true" if sa_flag else "false"} := rfl')
+                out.append(f'{r_ind}simp only [evalAssigns, evalExpr, setCVar, Option.bind, Bind.bind, hsa, Bool.false_eq_true, ite_self{slot_ne_suffix}, ↓reduceIte{hvs_eq_suffix}]')
+                for st in acts:
+                    val = st.get('value', {})
+                    if val.get('kind') != 'rt_arith':
+                        continue
+                    op = val['op']
+                    cert = bool(val.get('certified'))
+                    if cert and not sa_flag:
+                        th = 'fsaAddCertFast_eq_fsaAdd' if op == 'add' else 'fsaSubCertFast_eq_fsaSub'
+                        out.append(f'{r_ind}rw [({th} _ _ (by unfold inI64 Int64Min Int64Max at *; omega) (by unfold inI64 Int64Min Int64Max at *; omega) (by unfold inI64 Int64Min Int64Max at *; omega)).1]')
+                        out.append(f'{r_ind}try dsimp only')
+                        out.append(f'{r_ind}try simp only [Option.bind, Bind.bind, Bool.false_eq_true, bne_self_eq_false, beq_self_eq_true{slot_ne_suffix}, ↓reduceIte{hvs_eq_suffix}]')
+                    else:
+                        if is_ovf_fail:
+                            th_ok = 'fsaAdd_no_overflow' if op == 'add' else 'fsaSub_no_overflow'
+                            th_ov = 'fsaAdd_overflow' if op == 'add' else 'fsaSub_overflow'
+                            ok_tag = 'hsum' if op == 'add' else 'hdiff'
+                            solve_side = f'unfold inI64 Int64Min Int64Max at *; (try simp only [setCVar{slot_ne_suffix}, ↓reduceIte{hvs_eq_suffix}] at *); all_goals omega'
+                            out.append(f'{r_ind}first')
+                            out.append(f'{r_ind}  | (rw [{th_ok}]; (case {ok_tag} => {solve_side}))')
+                            out.append(f'{r_ind}  | (rw [{th_ov}]; (case ha => {solve_side}); (case hb => {solve_side}); (case hover => {solve_side}))')
+                        else:
+                            th_ok = 'fsaAdd_no_overflow' if op == 'add' else 'fsaSub_no_overflow'
+                            out.append(f'{r_ind}rw [{th_ok}]; rotate_left 1')
+                            out.append(f'{r_ind}· unfold inI64 Int64Min Int64Max at *; try simp only [setCVar{slot_ne_suffix}, ↓reduceIte{hvs_eq_suffix}] at *; omega')
+                        out.append(f'{r_ind}try dsimp only')
+                        out.append(f'{r_ind}try simp only [Option.bind, Bind.bind, Bool.false_eq_true, bne_self_eq_false, beq_self_eq_true{slot_ne_suffix}, ↓reduceIte{hvs_eq_suffix}]')
+
+            if overflow_fail:
                 out.append(
-                    f'{ind}  simp only [evalAssigns, evalExpr, setCVar, Option.bind, Bind.bind{slot_ne_suffix}, ↓reduceIte{hvs_eq_suffix}]'
+                    f'{ind}have hact : ∃ mFail, evalRunAction {cfg_n} {mod_n} {{ state := {si}, nowMs := nowMs, vars := c.vars }} FSA_OK {ai} {to_st} = some (false, mFail, FSA_ERR_OVERFLOW) := by'
                 )
-                out.append(f'{ind}  repeat (first')
-                out.append(f'{ind}    | rw [fsaAdd_no_overflow _ _ (by unfold inI64 Int64Min Int64Max; omega)]')
-                out.append(f'{ind}    | rw [fsaSub_no_overflow _ _ (by unfold inI64 Int64Min Int64Max; omega)]')
-                out.append(f'{ind}    | rw [(fsaAddCertFast_eq_fsaAdd _ _ (by unfold inI64 Int64Min Int64Max; omega) (by unfold inI64 Int64Min Int64Max; omega) (by unfold inI64 Int64Min Int64Max; omega)).1]')
-                out.append(f'{ind}    | rw [(fsaSubCertFast_eq_fsaSub _ _ (by unfold inI64 Int64Min Int64Max; omega) (by unfold inI64 Int64Min Int64Max; omega) (by unfold inI64 Int64Min Int64Max; omega)).1])')
-                out.append(f'{ind}  try simp only [setCVar, Option.bind, Bind.bind{slot_ne_suffix}, ↓reduceIte{hvs_eq_suffix}]')
+                out.append(f'{ind}  first')
+                out.append(f'{ind}    | (exfalso; unfold inI64 Int64Min Int64Max at *; (try simp only [setCVar{slot_ne_suffix}, ↓reduceIte{hvs_eq_suffix}] at *); omega)')
+                out.append(f'{ind}    | (')
+                out.append(f'{ind}      unfold evalRunAction')
+                out.append(f'{ind}      have hacts : {mod_n}.actions[{ai}]? = some {lean_acts} := rfl')
+                out.append(f'{ind}      rw [hacts]; dsimp only')
+                _emit_stmt_arith_rws(f'{ind}      ', is_ovf_fail=True)
+                out.append(f'{ind}      simp [Option.bind, Bind.bind, FSA_OK, FSA_ERR_OVERFLOW]')
+                out.append(f'{ind}      all_goals exact ⟨_, rfl⟩')
+                out.append(f'{ind}      )')
             else:
-                out.append(f'{ind}  simp only [evalAssigns, Option.bind, Bind.bind]')
-            if check_invs:
-                inv_exprs = bodies['check_inv_err'] or []
-                out.extend(_emit_inv_list_ok(
-                    f'{ind}  ', cfg_n, mod_n, post_c, inv_exprs, 'hinv_all'
-                ))
-                out.append(f'{ind}  have hci : {cfg_n}.checkInvariants = true := rfl')
-                out.append(f'{ind}  simp only [hci, ite_self, Option.bind, Bind.bind, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]')
-                out.append(f'{ind}  rw [hinv_all_gen]')
-                for _ in range(num_vars):
-                    out.append(f'{ind}  · simp [setCVar{slot_ne_suffix}{hvs_eq_suffix}]')
-                out.append(f'{ind}  try simp [Option.bind, Bind.bind, if_t_t, {cfg_n}, setCVar{hvs_eq_suffix}]')
-            else:
-                out.append(f'{ind}  have hci : {cfg_n}.checkInvariants = false := rfl')
-                out.append(f'{ind}  simp only [hci, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]')
-                out.append(f'{ind}  try simp [setCVar{hvs_eq_suffix}]')
+                out.append(
+                    f'{ind}have hact : evalRunAction {cfg_n} {mod_n} {{ state := {si}, nowMs := nowMs, vars := c.vars }} FSA_OK {ai} {to_st} = some (true, {post_c}, FSA_OK) := by'
+                )
+                out.append(f'{ind}  unfold evalRunAction')
+                out.append(f'{ind}  have hacts : {mod_n}.actions[{ai}]? = some {lean_acts} := rfl')
+                out.append(f'{ind}  rw [hacts]; dsimp only')
+                if acts:
+                    _emit_stmt_arith_rws(f'{ind}  ', is_ovf_fail=False)
+                    out.append(f'{ind}  try simp only [setCVar, Option.bind, Bind.bind{slot_ne_suffix}, ↓reduceIte{hvs_eq_suffix}]')
+                else:
+                    out.append(f'{ind}  simp only [evalAssigns, Option.bind, Bind.bind]')
+                if check_invs:
+                    inv_exprs = bodies['check_inv_err'] or []
+                    out.extend(_emit_inv_list_ok(
+                        f'{ind}  ', cfg_n, mod_n, post_c, inv_exprs, 'hinv_all'
+                    ))
+                    out.append(f'{ind}  have hci : {cfg_n}.checkInvariants = true := rfl')
+                    out.append(f'{ind}  simp only [hci, ite_self, Option.bind, Bind.bind, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]')
+                    out.append(f'{ind}  rw [hinv_all_gen]')
+                    for _ in range(num_vars):
+                        out.append(f'{ind}  · simp [setCVar{slot_ne_suffix}{hvs_eq_suffix}]')
+                    out.append(f'{ind}  try simp [Option.bind, Bind.bind, if_t_t, {cfg_n}, setCVar{hvs_eq_suffix}]')
+                else:
+                    out.append(f'{ind}  have hci : {cfg_n}.checkInvariants = false := rfl')
+                    out.append(f'{ind}  simp only [hci, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]')
+                    out.append(f'{ind}  try simp [setCVar{hvs_eq_suffix}]')
         else:
             out.append(
                 f'{ind}have hg_eval : evalGuard {cfg_n} {mod_n} {{ state := {si}, nowMs := nowMs, vars := c.vars }} FSA_OK {gi} = some (false, FSA_OK) := by'
@@ -573,13 +800,32 @@ def _render_lean_proof_file(
             out.append(f'{ind}rw [hgd_{k}]')
             if br == ri:
                 out.append(f'{ind}rw [hg_eval]')
-                out.append(f'{ind}have hcc : {cfg_n}.checkConflicts = {"true" if check_conflicts else "false"} := rfl')
-                out.append(f'{ind}simp only [Option.bind, Bind.bind, hcc, Bool.false_eq_true, ↓reduceIte]')
+                out.append(f'{ind}have hcc_{k} : {cfg_n}.checkConflicts = {"true" if check_conflicts else "false"} := rfl')
+                out.append(f'{ind}simp only [Option.bind, Bind.bind, hcc_{k}, Bool.false_eq_true, ↓reduceIte]')
+                if not check_conflicts:
+                    break
             else:
-                # Other rule in same bucket (if any) must not fire when guard is checked
-                out.append(f'{ind}simp only [Option.bind, Bind.bind]')
+                out.append(
+                    f'{ind}have hg_other_{k} : evalGuard {cfg_n} {mod_n} {{ state := {si}, nowMs := nowMs, vars := c.vars }} FSA_OK {bgi} = some (false, FSA_OK) := by'
+                )
+                out.append(
+                    f'{ind}  simp [evalGuard, {mod_n}, evalExpr{hvs_eq_suffix}{hg_extra}, FSA_OK]; try omega'
+                )
+                out.append(f'{ind}rw [hg_other_{k}]')
+                out.append(f'{ind}simp only [Option.bind, Bind.bind, Bool.false_eq_true, ↓reduceIte]')
         out.append(f'{ind}try rw [evalBucketAux_nil]')
-        if guard_holds:
+        if guard_holds and overflow_fail:
+            out.append(f'{ind}have har_ovf : {cfg_n}.atomicRollback = {"true" if atomic_rb else "false"} := rfl')
+            out.append(f'{ind}simp only [Option.bind, Bind.bind, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]')
+            out.append(f'{ind}have hai : {mod_n}.ruleAidx.getD (Int.ofNat {ri}).toNat 999999 = {ai} := by decide')
+            out.append(f'{ind}have hts : {mod_n}.ruleToState.getD (Int.ofNat {ri}).toNat 0 = {to_st} := by decide')
+            out.append(f'{ind}rcases hact with ⟨mFail, hact_eq⟩')
+            out.append(f'{ind}rw [hai, hts, hact_eq]')
+            if atomic_rb:
+                out.append(f'{ind}simp [Option.bind, Bind.bind, har_ovf, FSA_OK, FSA_ERR_OVERFLOW]')
+            else:
+                out.append(f'{ind}refine ⟨mFail, by simp [Option.bind, Bind.bind, har_ovf, FSA_OK, FSA_ERR_OVERFLOW], fun hrb => by simp [har_ovf] at hrb⟩')
+        elif guard_holds:
             out.append(f'{ind}simp only [Option.bind, Bind.bind, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]')
             out.append(f'{ind}have hai : {mod_n}.ruleAidx.getD (Int.ofNat {ri}).toNat 999999 = {ai} := by decide')
             out.append(f'{ind}have hts : {mod_n}.ruleToState.getD (Int.ofNat {ri}).toNat 0 = {to_st} := by decide')
@@ -598,6 +844,7 @@ def _render_lean_proof_file(
         parsed_mode: dict[str, Any],
         si: int,
         ei: int,
+        extra_hg_vars: list[str] | None = None,
     ) -> list[str]:
         tables = parsed_mode['tables']
         check_conflicts = int(parsed_mode['build_config']['macros'].get(f'{parsed_mode["module_prefix"].upper()}_CHECK_CONFLICTS', 0)) != 0
@@ -608,9 +855,15 @@ def _render_lean_proof_file(
         if bid is not None and brules:
             for k, br in enumerate(brules):
                 bgi = tables['rule_gidx'][br]
+                hg_ex = (', ' + ', '.join(extra_hg_vars)) if extra_hg_vars else ''
                 out.append(f'{ind}rw [evalBucketAux_cons]')
                 out.append(f'{ind}have hgd_{k} : {mod_n}.ruleGidx.getD {br} 999999 = {bgi} := by decide')
                 out.append(f'{ind}rw [hgd_{k}]')
+                if extra_hg_vars:
+                    out.append(f'{ind}have hgf_{k} : evalGuard {cfg_n} {mod_n} {{ state := {si}, nowMs := nowMs, vars := c.vars }} FSA_OK {bgi} = some (false, FSA_OK) := by')
+                    out.append(f'{ind}  simp [evalGuard, {mod_n}, evalExpr{hvs_eq_suffix}{hg_ex}, FSA_OK]; try omega')
+                    out.append(f'{ind}rw [hgf_{k}]')
+                    out.append(f'{ind}simp only [Option.bind, Bind.bind, Bool.false_eq_true, ↓reduceIte]')
             out.append(f'{ind}try rw [evalBucketAux_nil]')
         out.append(f'{ind}have hcc : {cfg_n}.checkConflicts = {"true" if check_conflicts else "false"} := rfl')
         out.append(f'{ind}have har : {cfg_n}.atomicRollback = {"true" if atomic_rb else "false"} := rfl')
@@ -829,10 +1082,24 @@ def _render_lean_proof_file(
             f'    else',
             f'      match dispatch Approved.model s ev.toNat zeroValues nowMs with',
             f'      | .ok b =>',
-            f'        ∃ c\', evalStepWs {cfg_n} {mod_n} c nowMs ev 0 =',
-            f'          some (FSA_OK, c\', (b.trace.getLast?.map (fun t => Int.ofNat t.rule)).getD (-1)) ∧',
-            f'          StateRel numVars c\' b.after ∧',
-            f'          Admitted Approved.model Approved.declaredStates Approved.declaredTimers b.after',
+            *(
+                [
+                    f'        (∃ c\', evalStepWs {cfg_n} {mod_n} c nowMs ev 0 =',
+                    f'          some (FSA_OK, c\', (b.trace.getLast?.map (fun t => Int.ofNat t.rule)).getD (-1)) ∧',
+                    f'          StateRel numVars c\' b.after ∧',
+                    f'          Admitted Approved.model Approved.declaredStates Approved.declaredTimers b.after) ∨',
+                    f'        (∃ c\', evalStepWs {cfg_n} {mod_n} c nowMs ev 0 =',
+                    f'          some (-FSA_ERR_OVERFLOW, c\', (b.trace.getLast?.map (fun t => Int.ofNat t.rule)).getD (-1)) ∧',
+                    f'          ({cfg_n}.atomicRollback = true → c\' = c))',
+                ]
+                if has_ovf_risks
+                else [
+                    f'        ∃ c\', evalStepWs {cfg_n} {mod_n} c nowMs ev 0 =',
+                    f'          some (FSA_OK, c\', (b.trace.getLast?.map (fun t => Int.ofNat t.rule)).getD (-1)) ∧',
+                    f'          StateRel numVars c\' b.after ∧',
+                    f'          Admitted Approved.model Approved.declaredStates Approved.declaredTimers b.after',
+                ]
+            ),
             f'      | .error Fault.uncovered =>',
             f'        evalStepWs {cfg_n} {mod_n} c nowMs ev 0 =',
             f'          some (-FSA_ERR_UNCOVERED, if {cfg_n}.atomicRollback then c else {{ c with nowMs := nowMs }}, -1)',
@@ -896,95 +1163,99 @@ def _render_lean_proof_file(
                     ])
                     lines.extend(_c_step_uncovered_lines(f'{ind_e}  ', cfg_n, mod_n, parsed_mode, si, ei))
                 else:
-                    ri = matching[0]
-                    rule_def = rules[ri]
-                    guard_is_true = rule_def.get('guard') is True
-                    post_c = _ir_post_cmachine(rule_def)
-                    var_assign_lines = []
-                    for vi in range(num_vars):
-                        var_assign_lines.append(f'{ind_e}      by_cases hvi{vi} : i = {vi}')
-                        var_assign_lines.append(f'{ind_e}      · subst hvi{vi}; simp [setCVar, FormalSpecAgent.TypedMachine.setValue, inI64, Int64Min, Int64Max{hvs_all_suffix}]; try omega')
-                    var_assign_lines.append(f'{ind_e}      omega')
-                    if guard_is_true:
+                    def _emit_ok_fire(cur_ind: str, ri: int, all_hgs: list[str]) -> None:
+                        rule_def = rules[ri]
+                        post_c = _ir_post_cmachine(rule_def)
+                        hg_rw = (', ' + ', '.join(all_hgs)) if all_hgs else ''
+                        var_assign_lines = []
+                        for vi in range(num_vars):
+                            var_assign_lines.append(f'{cur_ind}  by_cases hvi{vi} : i = {vi}')
+                            var_assign_lines.append(f'{cur_ind}  · subst hvi{vi}; simp [setCVar, FormalSpecAgent.TypedMachine.setValue, inI64, Int64Min, Int64Max{hvs_all_suffix}]; try (unfold inI64 Int64Min Int64Max at *; omega)')
+                        var_assign_lines.append(f'{cur_ind}  omega')
                         lines.extend([
-                            f'{ind_e}  have h_en : FormalSpecAgent.TypedMachine.enabled Approved.model {{ s with now := nowMs }} {ei} zeroValues = [Approved.rule_{ri}] := by',
-                            f'{ind_e}    unfold FormalSpecAgent.TypedMachine.enabled',
-                            f'{ind_e}    simp only [Approved.model, List.filter_cons, List.filter_nil, hsi{si}, {ir_simp_prefix}beq_self_eq_true, Bool.true_and, Bool.false_and]',
-                            f'{ind_e}    simp [FormalSpecAgent.TypedMachine.eval, FormalSpecAgent.TypedMachine.context, FormalSpecAgent.TypedIR.eval, FormalSpecAgent.TypedIR.getValue, {ir_simp_prefix}beq_iff_eq]',
-                            f'{ind_e}  have hfire : FormalSpecAgent.TypedMachine.fire Approved.model {{ s with now := nowMs }} {ei} zeroValues none =',
-                            f'{ind_e}      match FormalSpecAgent.TypedMachine.work Approved.rule_{ri}.actions (FormalSpecAgent.TypedMachine.withoutFiring {{ s with now := nowMs }} none) zeroValues [] with',
-                            f'{ind_e}      | .error f => .error f',
-                            f'{ind_e}      | .ok (snap, emitted) => .ok {{ after := {{ snap with state := Approved.rule_{ri}.target }}, rule := Approved.rule_{ri}.id, event := {ei}, fields := zeroValues, emitted := emitted }} := by',
-                            f'{ind_e}    rw [FormalSpecAgent.TypedMachine.fire, h_en]; dsimp only',
-                            f'{ind_e}    unfold FormalSpecAgent.TypedMachine.runRule FormalSpecAgent.TypedMachine.withoutFiring',
-                            f'{ind_e}    simp [{ir_simp_prefix}FormalSpecAgent.TypedMachine.work, FormalSpecAgent.TypedMachine.eval, FormalSpecAgent.TypedMachine.context, FormalSpecAgent.TypedIR.eval, FormalSpecAgent.TypedIR.getValue, invariantsHold, Approved.model, FormalSpecAgent.TypedMachine.setValue, equalValue_int_eq, decide_eq_true_eq]',
-                            f'{ind_e}    try dsimp only [FormalSpecAgent.TypedIR.Value] at *',
-                            f'{ind_e}    try (first | rfl | (repeat\' (first | apply And.intro | omega | (apply decide_eq_true; omega))) | (split; · rfl; · omega))',
-                            f'{ind_e}  rw [hfire]',
-                            f'{ind_e}  simp only [{ir_simp_prefix}FormalSpecAgent.TypedMachine.work, FormalSpecAgent.TypedMachine.withoutFiring, FormalSpecAgent.TypedMachine.eval, FormalSpecAgent.TypedMachine.context, FormalSpecAgent.TypedIR.eval, FormalSpecAgent.TypedIR.getValue, FormalSpecAgent.TypedMachine.setValue]',
-                            f'{ind_e}  refine ⟨{post_c}, ?_, ?_, ?_⟩',
-                            f'{ind_e}  ·',
+                            f'{cur_ind}have h_en : FormalSpecAgent.TypedMachine.enabled Approved.model {{ s with now := nowMs }} {ei} zeroValues = [Approved.rule_{ri}] := by',
+                            f'{cur_ind}  unfold FormalSpecAgent.TypedMachine.enabled',
+                            f'{cur_ind}  simp only [Approved.model, List.filter_cons, List.filter_nil, hsi{si}, {ir_simp_prefix}beq_self_eq_true, Bool.true_and, Bool.false_and]',
+                            f'{cur_ind}  simp [FormalSpecAgent.TypedMachine.eval, FormalSpecAgent.TypedMachine.context, FormalSpecAgent.TypedIR.eval, FormalSpecAgent.TypedIR.getValue, {ir_simp_prefix}beq_iff_eq, equalValue_int_eq, equalValue_int_ne{hg_rw}]; (try dsimp only [FormalSpecAgent.TypedIR.Value] at *); try (repeat\' (first | apply And.intro | omega | (intro; omega) | (apply decide_eq_true; omega) | (apply decide_eq_false; omega)))',
+                            f'{cur_ind}have hfire : FormalSpecAgent.TypedMachine.fire Approved.model {{ s with now := nowMs }} {ei} zeroValues none =',
+                            f'{cur_ind}    match FormalSpecAgent.TypedMachine.work Approved.rule_{ri}.actions (FormalSpecAgent.TypedMachine.withoutFiring {{ s with now := nowMs }} none) zeroValues [] with',
+                            f'{cur_ind}    | .error f => .error f',
+                            f'{cur_ind}    | .ok (snap, emitted) => .ok {{ after := {{ snap with state := Approved.rule_{ri}.target }}, rule := Approved.rule_{ri}.id, event := {ei}, fields := zeroValues, emitted := emitted }} := by',
+                            f'{cur_ind}  rw [FormalSpecAgent.TypedMachine.fire, h_en]; dsimp only',
+                            f'{cur_ind}  unfold FormalSpecAgent.TypedMachine.runRule FormalSpecAgent.TypedMachine.withoutFiring',
+                            f'{cur_ind}  simp [{ir_simp_prefix}FormalSpecAgent.TypedMachine.work, FormalSpecAgent.TypedMachine.eval, FormalSpecAgent.TypedMachine.context, FormalSpecAgent.TypedIR.eval, FormalSpecAgent.TypedIR.getValue, invariantsHold, Approved.model, FormalSpecAgent.TypedMachine.setValue, equalValue_int_eq, decide_eq_true_eq]',
+                            f'{cur_ind}  try dsimp only [FormalSpecAgent.TypedIR.Value] at *',
+                            f'{cur_ind}  try (first | rfl | (repeat\' (first | apply And.intro | omega | (apply decide_eq_true; omega))) | (split; · rfl; · omega))',
+                            f'{cur_ind}rw [hfire]',
+                            f'{cur_ind}simp only [{ir_simp_prefix}FormalSpecAgent.TypedMachine.work, FormalSpecAgent.TypedMachine.withoutFiring, FormalSpecAgent.TypedMachine.eval, FormalSpecAgent.TypedMachine.context, FormalSpecAgent.TypedIR.eval, FormalSpecAgent.TypedIR.getValue, FormalSpecAgent.TypedMachine.setValue]',
                         ])
-                        lines.extend(_c_step_matching_lines(
-                            f'{ind_e}    ', cfg_n, mod_n, parsed_mode, ri, si, ei, post_c,
-                            guard_holds=True, has_guard_hyp=False,
-                        ))
-                        lines.extend([
-                            f'{ind_e}  · refine ⟨rfl, rfl, hrel.2.2.1, hni64, ?_⟩',
-                            f'{ind_e}    intro i hi; unfold numVars at hi',
-                            '\n'.join(ln.replace(f'{ind_e}      ', f'{ind_e}    ', 1) for ln in var_assign_lines),
-                            f'{ind_e}  · refine ⟨?_, by simp [Approved.declaredStates], by intro te hte; simp [hrel.2.2.1] at hte, by simp [FormalSpecAgent.TimerRank.WellTimed, hrel.2.2.1]⟩',
-                            f'{ind_e}    simp [invariantsHold, Approved.model, {ir_simp_prefix}FormalSpecAgent.TypedMachine.eval, FormalSpecAgent.TypedMachine.context, FormalSpecAgent.TypedIR.eval, FormalSpecAgent.TypedIR.getValue, FormalSpecAgent.TypedMachine.setValue, equalValue_int_eq, decide_eq_true_eq]; try (dsimp only [FormalSpecAgent.TypedIR.Value] at *; repeat\' (first | apply And.intro | omega | (apply decide_eq_true; omega)))',
-                        ])
-                    else:
-                        lines.extend([
-                            f'{ind_e}  by_cases hg : FormalSpecAgent.TypedMachine.eval {{ s with now := nowMs }} zeroValues Approved.rule_{ri}.guard = true',
-                            f'{ind_e}  ·',
-                        ])
-                        lines.extend(_unpack_hg_lines(f'{ind_e}    ', ri, 'hg'))
-                        lines.extend([
-                            f'{ind_e}    have h_en : FormalSpecAgent.TypedMachine.enabled Approved.model {{ s with now := nowMs }} {ei} zeroValues = [Approved.rule_{ri}] := by',
-                            f'{ind_e}      unfold FormalSpecAgent.TypedMachine.enabled',
-                            f'{ind_e}      simp only [Approved.model, List.filter_cons, List.filter_nil, hsi{si}, {ir_simp_prefix}beq_self_eq_true, Bool.true_and, Bool.false_and]',
-                            f'{ind_e}      simp [FormalSpecAgent.TypedMachine.eval, FormalSpecAgent.TypedMachine.context, FormalSpecAgent.TypedIR.eval, FormalSpecAgent.TypedIR.getValue, {ir_simp_prefix}beq_iff_eq, hg0]',
-                            f'{ind_e}    have hfire : FormalSpecAgent.TypedMachine.fire Approved.model {{ s with now := nowMs }} {ei} zeroValues none =',
-                            f'{ind_e}        match FormalSpecAgent.TypedMachine.work Approved.rule_{ri}.actions (FormalSpecAgent.TypedMachine.withoutFiring {{ s with now := nowMs }} none) zeroValues [] with',
-                            f'{ind_e}        | .error f => .error f',
-                            f'{ind_e}        | .ok (snap, emitted) => .ok {{ after := {{ snap with state := Approved.rule_{ri}.target }}, rule := Approved.rule_{ri}.id, event := {ei}, fields := zeroValues, emitted := emitted }} := by',
-                            f'{ind_e}      rw [FormalSpecAgent.TypedMachine.fire, h_en]; dsimp only',
-                            f'{ind_e}      unfold FormalSpecAgent.TypedMachine.runRule FormalSpecAgent.TypedMachine.withoutFiring',
-                            f'{ind_e}      simp [{ir_simp_prefix}FormalSpecAgent.TypedMachine.work, FormalSpecAgent.TypedMachine.eval, FormalSpecAgent.TypedMachine.context, FormalSpecAgent.TypedIR.eval, FormalSpecAgent.TypedIR.getValue, invariantsHold, Approved.model, FormalSpecAgent.TypedMachine.setValue, equalValue_int_eq, decide_eq_true_eq]',
-                            f'{ind_e}      try dsimp only [FormalSpecAgent.TypedIR.Value] at *',
-                            f'{ind_e}      try (first | rfl | (repeat\' (first | apply And.intro | omega | (apply decide_eq_true; omega))) | (split; · rfl; · omega))',
-                            f'{ind_e}    rw [hfire]',
-                            f'{ind_e}    simp only [{ir_simp_prefix}FormalSpecAgent.TypedMachine.work, FormalSpecAgent.TypedMachine.withoutFiring, FormalSpecAgent.TypedMachine.eval, FormalSpecAgent.TypedMachine.context, FormalSpecAgent.TypedIR.eval, FormalSpecAgent.TypedIR.getValue, FormalSpecAgent.TypedMachine.setValue]',
-                            f'{ind_e}    refine ⟨{post_c}, ?_, ?_, ?_⟩',
-                            f'{ind_e}    ·',
-                        ])
-                        lines.extend(_c_step_matching_lines(
-                            f'{ind_e}      ', cfg_n, mod_n, parsed_mode, ri, si, ei, post_c,
-                            guard_holds=True, has_guard_hyp=True,
-                        ))
-                        lines.extend([
-                            f'{ind_e}    · refine ⟨rfl, rfl, hrel.2.2.1, hni64, ?_⟩',
-                            f'{ind_e}      intro i hi; unfold numVars at hi',
-                            '\n'.join(ln for ln in var_assign_lines),
-                            f'{ind_e}    · refine ⟨?_, by simp [Approved.declaredStates], by intro te hte; simp [hrel.2.2.1] at hte, by simp [FormalSpecAgent.TimerRank.WellTimed, hrel.2.2.1]⟩',
-                            f'{ind_e}      simp [invariantsHold, Approved.model, {ir_simp_prefix}FormalSpecAgent.TypedMachine.eval, FormalSpecAgent.TypedMachine.context, FormalSpecAgent.TypedIR.eval, FormalSpecAgent.TypedIR.getValue, FormalSpecAgent.TypedMachine.setValue, equalValue_int_eq, decide_eq_true_eq]; try (dsimp only [FormalSpecAgent.TypedIR.Value] at *; repeat\' (first | apply And.intro | omega | (apply decide_eq_true; omega)))',
-                            f'{ind_e}  ·',
-                        ])
-                        lines.extend(_unpack_hg_lines(f'{ind_e}    ', ri, 'hg'))
-                        lines.extend([
-                            f'{ind_e}    have h_en_empty : FormalSpecAgent.TypedMachine.enabled Approved.model {{ s with now := nowMs }} {ei} zeroValues = [] := by',
-                            f'{ind_e}      unfold FormalSpecAgent.TypedMachine.enabled',
-                            f'{ind_e}      simp only [Approved.model, List.filter_cons, List.filter_nil, hsi{si}, {ir_simp_prefix}beq_self_eq_true, Bool.true_and, Bool.false_and]',
-                            f'{ind_e}      simp [FormalSpecAgent.TypedMachine.eval, FormalSpecAgent.TypedMachine.context, FormalSpecAgent.TypedIR.eval, FormalSpecAgent.TypedIR.getValue, {ir_simp_prefix}beq_iff_eq, hg0]',
-                            f'{ind_e}    simp only [FormalSpecAgent.TypedMachine.fire, h_en_empty]',
-                        ])
-                        lines.extend(_c_step_matching_lines(
-                            f'{ind_e}    ', cfg_n, mod_n, parsed_mode, ri, si, ei, post_c,
-                            guard_holds=False, has_guard_hyp=True,
-                        ))
+                        ovfs = rule_ovf.get(ri, [])
+                        def _emit_ok_witness(w_ind: str, wrap_left: bool) -> None:
+                            if wrap_left:
+                                lines.append(f'{w_ind}left')
+                            lines.append(f'{w_ind}refine ⟨{post_c}, ?_, ?_, ?_⟩')
+                            lines.append(f'{w_ind}·')
+                            lines.extend(_c_step_matching_lines(
+                                f'{w_ind}  ', cfg_n, mod_n, parsed_mode, ri, si, ei, post_c,
+                                guard_holds=True, has_guard_hyp=False, extra_hg_vars=all_hgs,
+                            ))
+                            lines.extend([
+                                f'{w_ind}· refine ⟨rfl, rfl, hrel.2.2.1, hni64, ?_⟩',
+                                f'{w_ind}  intro i hi; unfold numVars at hi',
+                                *[ln.replace(cur_ind, w_ind, 1) for ln in var_assign_lines],
+                                f'{w_ind}· refine ⟨?_, by simp [Approved.declaredStates], by intro te hte; simp [hrel.2.2.1] at hte, by simp [FormalSpecAgent.TimerRank.WellTimed, hrel.2.2.1]⟩',
+                                f'{w_ind}  simp [invariantsHold, Approved.model, {ir_simp_prefix}FormalSpecAgent.TypedMachine.eval, FormalSpecAgent.TypedMachine.context, FormalSpecAgent.TypedIR.eval, FormalSpecAgent.TypedIR.getValue, FormalSpecAgent.TypedMachine.setValue, equalValue_int_eq, decide_eq_true_eq]; try (dsimp only [FormalSpecAgent.TypedIR.Value] at *; repeat\' (first | apply And.intro | omega | (apply decide_eq_true; omega)))',
+                            ])
+                        if ovfs:
+                            oc = ovfs[0]
+                            lines.append(f'{cur_ind}by_cases h_no_ovf : inI64 (({oc["lhs_lean"]}) {oc["op_sym"]} ({oc["rhs_lean"]}))')
+                            lines.append(f'{cur_ind}· try simp only [setCVar{slot_ne_suffix}, ↓reduceIte{hvs_eq_suffix}] at h_no_ovf')
+                            _emit_ok_witness(f'{cur_ind}  ', wrap_left=True)
+                            lines.append(f'{cur_ind}· right')
+                            lines.append(f'{cur_ind}  try simp only [setCVar{slot_ne_suffix}, ↓reduceIte{hvs_eq_suffix}] at h_no_ovf')
+                            atomic_rb_mode = int(parsed_mode['build_config']['macros'].get(f'{parsed_mode["module_prefix"].upper()}_ATOMIC_ROLLBACK', 0)) != 0
+                            if atomic_rb_mode:
+                                lines.append(f'{cur_ind}  refine ⟨c, ?_, fun _ => rfl⟩')
+                            lines.extend(_c_step_matching_lines(
+                                f'{cur_ind}  ', cfg_n, mod_n, parsed_mode, ri, si, ei, post_c,
+                                guard_holds=True, has_guard_hyp=False, extra_hg_vars=all_hgs,
+                                overflow_fail=True,
+                            ))
+                        else:
+                            if has_ovf_risks:
+                                _emit_ok_witness(cur_ind, wrap_left=True)
+                            else:
+                                _emit_ok_witness(cur_ind, wrap_left=False)
+
+                    def _emit_matching_chain(cur_ind: str, idx: int, neg_hgs: list[str]) -> None:
+                        if idx >= len(matching):
+                            hg_rw = (', ' + ', '.join(neg_hgs)) if neg_hgs else ''
+                            lines.extend([
+                                f'{cur_ind}have h_en_empty : FormalSpecAgent.TypedMachine.enabled Approved.model {{ s with now := nowMs }} {ei} zeroValues = [] := by',
+                                f'{cur_ind}  unfold FormalSpecAgent.TypedMachine.enabled',
+                                f'{cur_ind}  simp only [Approved.model, List.filter_cons, List.filter_nil, hsi{si}, {ir_simp_prefix}beq_self_eq_true, Bool.true_and, Bool.false_and]',
+                                f'{cur_ind}  simp [FormalSpecAgent.TypedMachine.eval, FormalSpecAgent.TypedMachine.context, FormalSpecAgent.TypedIR.eval, FormalSpecAgent.TypedIR.getValue, {ir_simp_prefix}beq_iff_eq, equalValue_int_eq, equalValue_int_ne{hg_rw}]; try omega',
+                                f'{cur_ind}simp only [FormalSpecAgent.TypedMachine.fire, h_en_empty]',
+                            ])
+                            lines.extend(_c_step_uncovered_lines(
+                                cur_ind, cfg_n, mod_n, parsed_mode, si, ei, extra_hg_vars=neg_hgs
+                            ))
+                            return
+                        ri = matching[idx]
+                        if rules[ri].get('guard') is True:
+                            _emit_ok_fire(cur_ind, ri, neg_hgs)
+                            return
+                        hg_n = f'hg_r{idx}'
+                        hg0_n = f'hg0_r{idx}'
+                        lines.append(f'{cur_ind}by_cases {hg_n} : FormalSpecAgent.TypedMachine.eval {{ s with now := nowMs }} zeroValues Approved.rule_{ri}.guard = true')
+                        lines.append(f'{cur_ind}·')
+                        lines.extend(_unpack_hg_lines(f'{cur_ind}  ', ri, hg_n, hg0_n))
+                        _emit_ok_fire(f'{cur_ind}  ', ri, [*neg_hgs, hg0_n])
+                        lines.append(f'{cur_ind}·')
+                        lines.extend(_unpack_hg_lines(f'{cur_ind}  ', ri, hg_n, hg0_n))
+                        _emit_matching_chain(f'{cur_ind}  ', idx + 1, [*neg_hgs, hg0_n])
+
+                    _emit_matching_chain(f'{ind_e}  ', 0, [])
             lines.append(f'      omega')
         lines.append('    omega')
         lines.append('')
@@ -999,11 +1270,19 @@ def _render_lean_proof_file(
             f'    (hok : (events.all (fun p => decide (inI64 p.1) && decide (p.2 = -1 ∨ (0 ≤ p.2 ∧ p.2.toNat ∈ Approved.model.externalEvents)))) = true)',
             f'    (hpw : List.Pairwise (fun a b => a ≤ b) (s.now :: events.map Prod.fst)) :',
             f'    (match irTrace Approved.model s events with',
-            f'     | .ok (_, sEnd) => ∃ rcs c\', evalTrace {cfg_n} {mod_n} c events = some (rcs, c\') ∧ rcs.all (fun r => r == FSA_OK) = true ∧ StateRel numVars c\' sEnd ∧ Admitted Approved.model Approved.declaredStates Approved.declaredTimers sEnd',
+            *(
+                [
+                    f'     | .ok (_, sEnd) => (∃ rcs c\', evalTrace {cfg_n} {mod_n} c events = some (rcs, c\') ∧ rcs.all (fun r => r == FSA_OK) = true ∧ StateRel numVars c\' sEnd ∧ Admitted Approved.model Approved.declaredStates Approved.declaredTimers sEnd) ∨ (∃ rcs c\', evalTrace {cfg_n} {mod_n} c events = some (rcs, c\') ∧ rcs.getLast? = some (-FSA_ERR_OVERFLOW))',
+                ]
+                if has_ovf_risks
+                else [
+                    f'     | .ok (_, sEnd) => ∃ rcs c\', evalTrace {cfg_n} {mod_n} c events = some (rcs, c\') ∧ rcs.all (fun r => r == FSA_OK) = true ∧ StateRel numVars c\' sEnd ∧ Admitted Approved.model Approved.declaredStates Approved.declaredTimers sEnd',
+                ]
+            ),
             f'     | .error _ => True) := by',
             f'  induction events generalizing c s with',
             f'  | nil =>',
-            f'      exact ⟨[], c, rfl, rfl, hrel, hadm⟩',
+            f'      exact Or.inl ⟨[], c, rfl, rfl, hrel, hadm⟩' if has_ovf_risks else f'      exact ⟨[], c, rfl, rfl, hrel, hadm⟩',
             f'  | cons hd tl ih =>',
             f'      simp only [List.all_cons, Bool.and_eq_true, decide_eq_true_eq] at hok',
             f'      simp only [List.map_cons, List.pairwise_cons] at hpw',
@@ -1021,10 +1300,24 @@ def _render_lean_proof_file(
             f'        | error _ => trivial',
             f'        | ok pair =>',
             f'            simp only [htl] at hrest',
-            f'            rcases hrest with ⟨rcs, cEnd, hct, hrcs, hrelE, hadmE⟩',
-            f'            refine ⟨FSA_OK :: rcs, cEnd, ?_, ?_, hrelE, hadmE⟩',
-            f'            · unfold evalTrace; simp [hc1, FSA_OK, hct]',
-            f'            · simp only [List.all_cons, Bool.and_eq_true, beq_iff_eq, FSA_OK]; exact ⟨trivial, hrcs⟩',
+            *([] if has_ovf_risks else [f'            rcases hrest with ⟨rcs, cEnd, hct, hrcs, hrelE, hadmE⟩']),
+            *(
+                [
+                    f'            rcases hrest with ⟨rcs, cEnd, hct, hrcs, hrelE, hadmE⟩ | ⟨rcs, cEnd, hct, hlast⟩',
+                    f'            · left; refine ⟨FSA_OK :: rcs, cEnd, ?_, ?_, hrelE, hadmE⟩',
+                    f'              · unfold evalTrace; simp [hc1, FSA_OK, hct]',
+                    f'              · simp only [List.all_cons, Bool.and_eq_true, beq_iff_eq, FSA_OK]; exact ⟨trivial, hrcs⟩',
+                    f'            · right; refine ⟨FSA_OK :: rcs, cEnd, ?_, ?_⟩',
+                    f'              · unfold evalTrace; simp [hc1, FSA_OK, hct]',
+                    f'              · cases rcs with | nil => simp at hlast | cons rh rt => simpa using hlast',
+                ]
+                if has_ovf_risks
+                else [
+                    f'            refine ⟨FSA_OK :: rcs, cEnd, ?_, ?_, hrelE, hadmE⟩',
+                    f'            · unfold evalTrace; simp [hc1, FSA_OK, hct]',
+                    f'            · simp only [List.all_cons, Bool.and_eq_true, beq_iff_eq, FSA_OK]; exact ⟨trivial, hrcs⟩',
+                ]
+            ),
             f'      · simp only [hneg, ↓reduceIte] at hst',
             f'        unfold irTrace',
             f'        simp only [hneg, ↓reduceIte]',
@@ -1032,18 +1325,46 @@ def _render_lean_proof_file(
             f'        | error f => trivial',
             f'        | ok b =>',
             f'            simp only [hdisp] at hst',
-            f'            rcases hst with ⟨c1, hc1, hrel1, hadm1⟩',
-            f'            have hbnow : b.after.now = hd.1 := dispatch_no_timers_now Approved.model s hd.2 hd.1 hrel.2.2.1 hle b (by simpa [hneg] using hdisp)',
-            f'            have hpw_tl : List.Pairwise (fun a b => a ≤ b) (b.after.now :: tl.map Prod.fst) := by rw [hbnow]; exact List.pairwise_cons.mpr hpw.2',
-            f'            have hrest := ih c1 b.after hrel1 hadm1 hok.2 hpw_tl',
-            f'            cases htl : irTrace Approved.model b.after tl with',
-            f'            | error _ => simp only [htl] at hrest ⊢',
-            f'            | ok pair =>',
-            f'                simp only [htl] at hrest ⊢',
-            f'                rcases hrest with ⟨rcs, cEnd, hct, hrcs, hrelE, hadmE⟩',
-            f'                refine ⟨FSA_OK :: rcs, cEnd, ?_, ?_, hrelE, hadmE⟩',
-            f'                · unfold evalTrace; simp [hc1, FSA_OK, hct]',
-            f'                · simp only [List.all_cons, Bool.and_eq_true, beq_iff_eq, FSA_OK]; exact ⟨trivial, hrcs⟩',
+            *(
+                [
+                    f'            rcases hst with ⟨c1, hc1, hrel1, hadm1⟩ | ⟨c1, hc1, _⟩',
+                    f'            · have hbnow : b.after.now = hd.1 := dispatch_no_timers_now Approved.model s hd.2 hd.1 hrel.2.2.1 hle b (by simpa [hneg] using hdisp)',
+                    f'              have hpw_tl : List.Pairwise (fun a b => a ≤ b) (b.after.now :: tl.map Prod.fst) := by rw [hbnow]; exact List.pairwise_cons.mpr hpw.2',
+                    f'              have hrest := ih c1 b.after hrel1 hadm1 hok.2 hpw_tl',
+                    f'              cases htl : irTrace Approved.model b.after tl with',
+                    f'              | error _ => simp only [htl] at hrest ⊢',
+                    f'              | ok pair =>',
+                    f'                  simp only [htl] at hrest ⊢',
+                    f'                  rcases hrest with ⟨rcs, cEnd, hct, hrcs, hrelE, hadmE⟩ | ⟨rcs, cEnd, hct, hlast⟩',
+                    f'                  · left; refine ⟨FSA_OK :: rcs, cEnd, ?_, ?_, hrelE, hadmE⟩',
+                    f'                    · unfold evalTrace; simp [hc1, FSA_OK, hct]',
+                    f'                    · simp only [List.all_cons, Bool.and_eq_true, beq_iff_eq, FSA_OK]; exact ⟨trivial, hrcs⟩',
+                    f'                  · right; refine ⟨FSA_OK :: rcs, cEnd, ?_, ?_⟩',
+                    f'                    · unfold evalTrace; simp [hc1, FSA_OK, hct]',
+                    f'                    · cases rcs with | nil => simp at hlast | cons rh rt => simpa using hlast',
+                    f'            · cases htl : irTrace Approved.model b.after tl with',
+                    f'              | error _ => simp only [htl]',
+                    f'              | ok pair =>',
+                    f'                  simp only [htl]',
+                    f'                  right; refine ⟨[-FSA_ERR_OVERFLOW], c1, ?_, rfl⟩',
+                    f'                  unfold evalTrace; simp [hc1, FSA_OK, FSA_ERR_OVERFLOW]',
+                ]
+                if has_ovf_risks
+                else [
+                    f'            rcases hst with ⟨c1, hc1, hrel1, hadm1⟩',
+                    f'            have hbnow : b.after.now = hd.1 := dispatch_no_timers_now Approved.model s hd.2 hd.1 hrel.2.2.1 hle b (by simpa [hneg] using hdisp)',
+                    f'            have hpw_tl : List.Pairwise (fun a b => a ≤ b) (b.after.now :: tl.map Prod.fst) := by rw [hbnow]; exact List.pairwise_cons.mpr hpw.2',
+                    f'            have hrest := ih c1 b.after hrel1 hadm1 hok.2 hpw_tl',
+                    f'            cases htl : irTrace Approved.model b.after tl with',
+                    f'            | error _ => simp only [htl] at hrest ⊢',
+                    f'            | ok pair =>',
+                    f'                simp only [htl] at hrest ⊢',
+                    f'                rcases hrest with ⟨rcs, cEnd, hct, hrcs, hrelE, hadmE⟩',
+                    f'                refine ⟨FSA_OK :: rcs, cEnd, ?_, ?_, hrelE, hadmE⟩',
+                    f'                · unfold evalTrace; simp [hc1, FSA_OK, hct]',
+                    f'                · simp only [List.all_cons, Bool.and_eq_true, beq_iff_eq, FSA_OK]; exact ⟨trivial, hrcs⟩',
+                ]
+            ),
             '',
         ])
         _add_thm(t_trace)
@@ -1115,6 +1436,17 @@ def _render_lean_proof_file(
     # 10. Strict-vs-Fast observational equivalence (reusing decomposed per-mode step proofs!)
     if 'system-fast' in modes and 'system-strict' in modes:
         t_eq = 'strict_fast_obs_equiv'
+        fast_rb_eq = int(parsed_by_mode['system-fast']['build_config']['macros'].get(f'{parsed_by_mode["system-fast"]["module_prefix"].upper()}_ATOMIC_ROLLBACK', 0)) != 0
+        strict_rb_eq = int(parsed_by_mode['system-strict']['build_config']['macros'].get(f'{parsed_by_mode["system-strict"]["module_prefix"].upper()}_ATOMIC_ROLLBACK', 0)) != 0
+        no_ovf_hyps: list[str] = []
+        if has_ovf_risks and fast_rb_eq != strict_rb_eq:
+            seen_conds: set[str] = set()
+            for recs in rule_ovf.values():
+                for oc in recs:
+                    cond = f'inI64 (({oc["lhs_lean"]}) {oc["op_sym"]} ({oc["rhs_lean"]}))'
+                    if cond not in seen_conds:
+                        seen_conds.add(cond)
+                        no_ovf_hyps.append(f'    (h_no_ovf_{len(no_ovf_hyps)} : {cond})')
         lines.extend([
             f'theorem {t_eq} (c : CMachine) (s : Snapshot) (nowMs ev : Int)',
             f'    (hrel : StateRel numVars c s)',
@@ -1122,12 +1454,15 @@ def _render_lean_proof_file(
             f'    (hni64 : inI64 nowMs)',
             f'    (hle : s.now ≤ nowMs)',
             f'    (hev : ev = -1 ∨ (0 ≤ ev ∧ ev.toNat ∈ Approved.model.externalEvents))',
-            f'    (hdefined : ev < 0 ∨ (∃ b, dispatch Approved.model s ev.toNat zeroValues nowMs = .ok b)) :',
+            f'    (hdefined : ev < 0 ∨ (∃ b, dispatch Approved.model s ev.toNat zeroValues nowMs = .ok b))',
+            *no_ovf_hyps,
+            f'    :',
             f'    evalStepWs cfg_fast cModule_fast c nowMs ev 0 = evalStepWs cfg_strict cModule_strict c nowMs ev 0 := by',
         ])
         lines.extend(_unpack_hinv_lines('  '))
         lines.extend([
             hvs_unpack,
+            *[f'  try simp only [setCVar{slot_ne_suffix}, ↓reduceIte{hvs_eq_suffix}] at h_no_ovf_{k}' for k in range(len(no_ovf_hyps))],
             f'  have hnotlt : ¬ nowMs < s.now := by omega',
             f'  rcases hdefined with hneg | ⟨b, hb⟩',
             f'  · rcases hev with rfl | ⟨he0, _⟩',
@@ -1178,48 +1513,92 @@ def _render_lean_proof_file(
                         f'            simp [FormalSpecAgent.TypedMachine.fire, h_en_empty] at htr',
                     ])
                 else:
-                    ri = matching[0]
-                    rule_def = rules[ri]
-                    guard_is_true = rule_def.get('guard') is True
-                    post_c = _ir_post_cmachine(rule_def)
-                    if guard_is_true:
-                        lines.append(f'            have hf : evalStepWs cfg_fast cModule_fast c nowMs {ei} 0 = some (FSA_OK, {post_c}, {ri}) := by')
-                        lines.extend(_c_step_matching_lines(
-                            '              ', 'cfg_fast', 'cModule_fast', parsed_by_mode['system-fast'],
-                            ri, si, ei, post_c, guard_holds=True, has_guard_hyp=False,
-                        ))
-                        lines.append(f'            have hs : evalStepWs cfg_strict cModule_strict c nowMs {ei} 0 = some (FSA_OK, {post_c}, {ri}) := by')
-                        lines.extend(_c_step_matching_lines(
-                            '              ', 'cfg_strict', 'cModule_strict', parsed_by_mode['system-strict'],
-                            ri, si, ei, post_c, guard_holds=True, has_guard_hyp=False,
-                        ))
-                        lines.append(f'            exact hf.trans hs.symm')
-                    else:
-                        lines.extend([
-                            f'            by_cases hg : FormalSpecAgent.TypedMachine.eval {{ s with now := nowMs }} zeroValues Approved.rule_{ri}.guard = true',
-                            f'            ·',
-                        ])
-                        lines.extend(_unpack_hg_lines('              ', ri, 'hg'))
-                        lines.append(f'              have hf : evalStepWs cfg_fast cModule_fast c nowMs {ei} 0 = some (FSA_OK, {post_c}, {ri}) := by')
-                        lines.extend(_c_step_matching_lines(
-                            '                ', 'cfg_fast', 'cModule_fast', parsed_by_mode['system-fast'],
-                            ri, si, ei, post_c, guard_holds=True, has_guard_hyp=True,
-                        ))
-                        lines.append(f'              have hs : evalStepWs cfg_strict cModule_strict c nowMs {ei} 0 = some (FSA_OK, {post_c}, {ri}) := by')
-                        lines.extend(_c_step_matching_lines(
-                            '                ', 'cfg_strict', 'cModule_strict', parsed_by_mode['system-strict'],
-                            ri, si, ei, post_c, guard_holds=True, has_guard_hyp=True,
-                        ))
-                        lines.append(f'              exact hf.trans hs.symm')
-                        lines.append(f'            ·')
-                        lines.extend(_unpack_hg_lines('              ', ri, 'hg'))
-                        lines.extend([
-                            f'              have h_en_empty : FormalSpecAgent.TypedMachine.enabled Approved.model {{ s with now := nowMs }} {ei} zeroValues = [] := by',
-                            f'                unfold FormalSpecAgent.TypedMachine.enabled',
-                            f'                simp only [Approved.model, List.filter_cons, List.filter_nil, hsi{si}, {ir_simp_prefix}beq_self_eq_true, Bool.true_and, Bool.false_and]',
-                            f'                simp [FormalSpecAgent.TypedMachine.eval, FormalSpecAgent.TypedMachine.context, FormalSpecAgent.TypedIR.eval, FormalSpecAgent.TypedIR.getValue, {ir_simp_prefix}beq_iff_eq, Bool.false_eq_true, hg0]',
-                            f'              simp [FormalSpecAgent.TypedMachine.fire, h_en_empty] at htr',
-                        ])
+                    def _emit_eq_fire(cur_ind: str, ri: int, all_hgs: list[str]) -> None:
+                        rule_def = rules[ri]
+                        post_c = _ir_post_cmachine(rule_def)
+                        ovfs = rule_ovf.get(ri, [])
+                        if ovfs:
+                            oc = ovfs[0]
+                            fast_rb = int(parsed_by_mode['system-fast']['build_config']['macros'].get(f'{parsed_by_mode["system-fast"]["module_prefix"].upper()}_ATOMIC_ROLLBACK', 0)) != 0
+                            strict_rb = int(parsed_by_mode['system-strict']['build_config']['macros'].get(f'{parsed_by_mode["system-strict"]["module_prefix"].upper()}_ATOMIC_ROLLBACK', 0)) != 0
+                            if fast_rb == strict_rb:
+                                lines.append(f'{cur_ind}by_cases h_no_ovf : inI64 (({oc["lhs_lean"]}) {oc["op_sym"]} ({oc["rhs_lean"]}))')
+                                lines.append(f'{cur_ind}· try simp only [setCVar{slot_ne_suffix}, ↓reduceIte{hvs_eq_suffix}] at h_no_ovf')
+                                lines.append(f'{cur_ind}  have hf : evalStepWs cfg_fast cModule_fast c nowMs {ei} 0 = some (FSA_OK, {post_c}, {ri}) := by')
+                                lines.extend(_c_step_matching_lines(
+                                    f'{cur_ind}    ', 'cfg_fast', 'cModule_fast', parsed_by_mode['system-fast'],
+                                    ri, si, ei, post_c, guard_holds=True, has_guard_hyp=False, extra_hg_vars=all_hgs,
+                                ))
+                                lines.append(f'{cur_ind}  have hs : evalStepWs cfg_strict cModule_strict c nowMs {ei} 0 = some (FSA_OK, {post_c}, {ri}) := by')
+                                lines.extend(_c_step_matching_lines(
+                                    f'{cur_ind}    ', 'cfg_strict', 'cModule_strict', parsed_by_mode['system-strict'],
+                                    ri, si, ei, post_c, guard_holds=True, has_guard_hyp=False, extra_hg_vars=all_hgs,
+                                ))
+                                lines.append(f'{cur_ind}  exact hf.trans hs.symm')
+                                lines.append(f'{cur_ind}· have hf : evalStepWs cfg_fast cModule_fast c nowMs {ei} 0 = some (-FSA_ERR_OVERFLOW, c, {ri}) := by')
+                                lines.extend(_c_step_matching_lines(
+                                    f'{cur_ind}    ', 'cfg_fast', 'cModule_fast', parsed_by_mode['system-fast'],
+                                    ri, si, ei, post_c, guard_holds=True, has_guard_hyp=False, extra_hg_vars=all_hgs,
+                                    overflow_fail=True,
+                                ))
+                                lines.append(f'{cur_ind}  have hs : evalStepWs cfg_strict cModule_strict c nowMs {ei} 0 = some (-FSA_ERR_OVERFLOW, c, {ri}) := by')
+                                lines.extend(_c_step_matching_lines(
+                                    f'{cur_ind}    ', 'cfg_strict', 'cModule_strict', parsed_by_mode['system-strict'],
+                                    ri, si, ei, post_c, guard_holds=True, has_guard_hyp=False, extra_hg_vars=all_hgs,
+                                    overflow_fail=True,
+                                ))
+                                lines.append(f'{cur_ind}  exact hf.trans hs.symm')
+                            else:
+                                lines.append(f'{cur_ind}have hf : evalStepWs cfg_fast cModule_fast c nowMs {ei} 0 = some (FSA_OK, {post_c}, {ri}) := by')
+                                lines.extend(_c_step_matching_lines(
+                                    f'{cur_ind}  ', 'cfg_fast', 'cModule_fast', parsed_by_mode['system-fast'],
+                                    ri, si, ei, post_c, guard_holds=True, has_guard_hyp=False, extra_hg_vars=all_hgs,
+                                ))
+                                lines.append(f'{cur_ind}have hs : evalStepWs cfg_strict cModule_strict c nowMs {ei} 0 = some (FSA_OK, {post_c}, {ri}) := by')
+                                lines.extend(_c_step_matching_lines(
+                                    f'{cur_ind}  ', 'cfg_strict', 'cModule_strict', parsed_by_mode['system-strict'],
+                                    ri, si, ei, post_c, guard_holds=True, has_guard_hyp=False, extra_hg_vars=all_hgs,
+                                ))
+                                lines.append(f'{cur_ind}exact hf.trans hs.symm')
+                        else:
+                            lines.append(f'{cur_ind}have hf : evalStepWs cfg_fast cModule_fast c nowMs {ei} 0 = some (FSA_OK, {post_c}, {ri}) := by')
+                            lines.extend(_c_step_matching_lines(
+                                f'{cur_ind}  ', 'cfg_fast', 'cModule_fast', parsed_by_mode['system-fast'],
+                                ri, si, ei, post_c, guard_holds=True, has_guard_hyp=False, extra_hg_vars=all_hgs,
+                            ))
+                            lines.append(f'{cur_ind}have hs : evalStepWs cfg_strict cModule_strict c nowMs {ei} 0 = some (FSA_OK, {post_c}, {ri}) := by')
+                            lines.extend(_c_step_matching_lines(
+                                f'{cur_ind}  ', 'cfg_strict', 'cModule_strict', parsed_by_mode['system-strict'],
+                                ri, si, ei, post_c, guard_holds=True, has_guard_hyp=False, extra_hg_vars=all_hgs,
+                            ))
+                            lines.append(f'{cur_ind}exact hf.trans hs.symm')
+
+                    def _emit_eq_chain(cur_ind: str, idx: int, neg_hgs: list[str]) -> None:
+                        if idx >= len(matching):
+                            hg_rw = (', ' + ', '.join(neg_hgs)) if neg_hgs else ''
+                            lines.extend([
+                                f'{cur_ind}have h_en_empty : FormalSpecAgent.TypedMachine.enabled Approved.model {{ s with now := nowMs }} {ei} zeroValues = [] := by',
+                                f'{cur_ind}  unfold FormalSpecAgent.TypedMachine.enabled',
+                                f'{cur_ind}  simp only [Approved.model, List.filter_cons, List.filter_nil, hsi{si}, {ir_simp_prefix}beq_self_eq_true, Bool.true_and, Bool.false_and]',
+                                f'{cur_ind}  simp [FormalSpecAgent.TypedMachine.eval, FormalSpecAgent.TypedMachine.context, FormalSpecAgent.TypedIR.eval, FormalSpecAgent.TypedIR.getValue, {ir_simp_prefix}beq_iff_eq, equalValue_int_eq, equalValue_int_ne{hg_rw}]; try omega',
+                                f'{cur_ind}simp [FormalSpecAgent.TypedMachine.fire, h_en_empty] at htr',
+                            ])
+                            return
+                        ri = matching[idx]
+                        if rules[ri].get('guard') is True:
+                            _emit_eq_fire(cur_ind, ri, neg_hgs)
+                            return
+                        hg_n = f'hg_r{idx}'
+                        hg0_n = f'hg0_r{idx}'
+                        lines.append(f'{cur_ind}by_cases {hg_n} : FormalSpecAgent.TypedMachine.eval {{ s with now := nowMs }} zeroValues Approved.rule_{ri}.guard = true')
+                        lines.append(f'{cur_ind}·')
+                        lines.extend(_unpack_hg_lines(f'{cur_ind}  ', ri, hg_n, hg0_n))
+                        _emit_eq_fire(f'{cur_ind}  ', ri, [*neg_hgs, hg0_n])
+                        lines.append(f'{cur_ind}·')
+                        lines.extend(_unpack_hg_lines(f'{cur_ind}  ', ri, hg_n, hg0_n))
+                        _emit_eq_chain(f'{cur_ind}  ', idx + 1, [*neg_hgs, hg0_n])
+
+                    _emit_eq_chain('            ', 0, [])
             lines.append('          omega')
         lines.append('        omega')
         lines.append('')
@@ -1301,6 +1680,18 @@ def render_check_summary_md(report: dict[str, Any]) -> str:
             '',
             f'- **Bounds Cert SHA-256**: `{report["bounds_cert"]["bounds_cert_sha256"]}`',
         ])
+    if report.get('resource_bounds'):
+        lines.extend([
+            '',
+            '## Resource / Signed-64-Bit Overflow Boundaries',
+            '',
+            '| Rule | Variable | Op | Behavior at `INT64_MAX`/`INT64_MIN` |',
+            '|---|---|---|---|',
+        ])
+        for rb in report['resource_bounds']:
+            lines.append(
+                f'| `{rb["rule_id"]}` | `{rb["target_var"]}` | `{rb["op"]}` | {rb["runtime_behavior_at_bound"]} |'
+            )
     if report.get('evidence_buckets'):
         eb = report['evidence_buckets']
         lines.extend([
@@ -1445,12 +1836,27 @@ def run_tv_check(
     c_artifact_src = '\n'.join(c_artifact_parts)
     (out_dir / 'CArtifact.lean').write_text(c_artifact_src, encoding='utf-8')
 
+    var_names = list(model.get('variables', {}).keys())
+    rule_overflow_conds = _detect_rule_overflow_conds(model, var_names)
+    resource_bounds = [
+        {
+            'rule_index': rec['rule_index'],
+            'rule_id': rec['rule_id'],
+            'target_var': rec['target_var'],
+            'op': rec['op'],
+            'interval': rec['interval'],
+            'runtime_behavior_at_bound': 'returns -FSA_ERR_OVERFLOW (atomic rollback when ATOMIC_ROLLBACK=1)',
+        }
+        for recs in rule_overflow_conds.values()
+        for rec in recs
+    ]
     proof_src, theorem_names = _render_lean_proof_file(
         model=model,
         approved_src=approved_src,
         modes=modes,
         parsed_by_mode=parsed_by_mode,
         cert_site_records=cert_site_records,
+        rule_overflow_conds=rule_overflow_conds,
     )
     _audit_no_sorry(proof_src, 'TVProof.lean')
     (out_dir / 'TVProof.lean').write_text(proof_src, encoding='utf-8')
@@ -1513,6 +1919,7 @@ def run_tv_check(
         'runtime_header': rt_defs,
         'bounds_cert': cert_meta,
         'cert_sites': cert_site_records,
+        'resource_bounds': resource_bounds,
         'modes': modes,
         'theorems_proved': theorem_names,
         'evidence_buckets': evidence_buckets,
