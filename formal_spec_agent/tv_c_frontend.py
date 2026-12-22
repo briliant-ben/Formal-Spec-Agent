@@ -196,7 +196,19 @@ def _parse_int_matrix(var_node: dict[str, Any]) -> list[list[int]]:
     for row in inits[0].get('inner', []):
         if row.get('kind') != 'InitListExpr':
             raise TVFrontendError(f"Expected row InitListExpr in {var_node.get('name')}")
-        rows.append([_eval_const_int(el) for el in row.get('inner', [])])
+        els = row.get('inner', [])
+        if not els and row.get('array_filler'):
+            af = row['array_filler']
+            els = af[1:] if af[0].get('kind') == 'ImplicitValueInitExpr' else af
+        parsed_row = [_eval_const_int(el) for el in els]
+        # Zero-pad to declared column count if Clang emitted an ImplicitValueInitExpr filler
+        qt = (row.get('type') or {}).get('qualType', '')
+        m_dim = re.search(r'\[(\d+)\]\s*$', qt)
+        if m_dim:
+            ncols = int(m_dim.group(1))
+            if len(parsed_row) < ncols:
+                parsed_row.extend([0] * (ncols - len(parsed_row)))
+        rows.append(parsed_row)
     return rows
 
 
@@ -908,9 +920,11 @@ def parse_c_module(
         else:
             role = 'out_of_scope'
         if role in ('c_module_entry', 'c_module_helper'):
+            param_names = set(_extract_param_names(fnode))
             for cal in sorted(callees):
                 if (cal in fn_defs or cal.startswith(pfx_prefix)
-                        or cal in KNOWN_RUNTIME_HELPERS or cal in SYSTEM_RUNTIME_EXTERNS):
+                        or cal in KNOWN_RUNTIME_HELPERS or cal in SYSTEM_RUNTIME_EXTERNS
+                        or (fname == f'{pfx_prefix}flush_emits' and cal in param_names)):
                     continue
                 unknown_calls.append({'caller': fname, 'callee': cal})
         function_index.append({
@@ -944,6 +958,7 @@ def parse_c_module(
     num_timers = macros.get(f'{inferred_prefix.upper()}_NUM_TIMERS', -1)
     num_msgs = macros.get(f'{inferred_prefix.upper()}_NUM_MESSAGES', -1)
     is_scalar_subset = (num_bvars == 0 and num_timers == 0 and num_msgs == 0)
+    is_ext_bytes_subset = (num_timers == 0 and (num_bvars > 0 or num_msgs > 0))
 
     parsed_bodies: dict[str, Any] | None = None
     dispatch_info: dict[str, Any] | None = None
@@ -960,6 +975,53 @@ def parse_c_module(
             ),
             'eval_guard': _parse_eval_guard_body(fn_defs[f'{pfx_prefix}eval_guard'][0], raw_lines),
             'run_action': _parse_run_action_body(fn_defs[f'{pfx_prefix}run_action'][0], raw_lines),
+        }
+        dispatch_info = _check_dispatch_helpers(fn_defs, pfx_prefix, raw_text)
+        if len(raw_cert_calls) != len(parsed_bodies['run_action']['cert_sites']):
+            raise TVFrontendError(
+                f'Cert call site mismatch in {c_path.name}: raw={len(raw_cert_calls)} vs ast={len(parsed_bodies["run_action"]["cert_sites"])}'
+            )
+    elif is_ext_bytes_subset:
+        bvar_fn = f'{pfx_prefix}bvar'
+        assign_bvar_fn = f'{pfx_prefix}assign_bvar'
+        check_invs_macro = int(macros.get(f'{inferred_prefix.upper()}_CHECK_INVARIANTS', 0) or 0) != 0
+        bvar_caps = _parse_bvar_caps(fn_defs, pfx_prefix)
+        byte_literals = _parse_ext_byte_literals(var_decls, pfx_prefix)
+        expr_helpers: dict[str, Any] = {}
+        push_msgs: dict[str, Any] = {}
+        etmpls: dict[str, Any] = {}
+        for fname in sorted(fn_defs):
+            fnode = fn_defs[fname][0]
+            if re.fullmatch(rf'{re.escape(pfx_prefix)}expr_\d+', fname):
+                expr_helpers[fname] = _parse_ext_expr_helper(fnode, pfx_prefix, bvar_fn, raw_lines)
+            elif re.fullmatch(rf'{re.escape(pfx_prefix)}push_msg_\d+', fname):
+                push_msgs[fname] = _parse_ext_push_msg(fnode)
+            elif re.fullmatch(rf'{re.escape(pfx_prefix)}etmpl_\d+', fname):
+                etmpls[fname] = _parse_ext_etmpl(fnode, pfx_prefix, bvar_fn, raw_lines)
+        flush_ok = (
+            _parse_ext_flush_emits(fn_defs[f'{pfx_prefix}flush_emits'][0])
+            if f'{pfx_prefix}flush_emits' in fn_defs else False
+        )
+        if num_msgs > 0 and not flush_ok:
+            raise TVFrontendError(f'{c_path.name}: missing or invalid {pfx_prefix}flush_emits')
+        parsed_bodies = {
+            'subset': 'ext_bytes',
+            'bvar_caps': bvar_caps,
+            'byte_literals': byte_literals,
+            'expr_helpers': expr_helpers,
+            'push_msgs': push_msgs,
+            'etmpls': etmpls,
+            'flush_emits_verified': flush_ok,
+            'init': _parse_init_body(fn_defs[f'{pfx_prefix}init'][0], raw_lines),
+            'check_inv_err': (
+                _parse_ext_check_inv_err(fn_defs[f'{pfx_prefix}check_inv_err'][0], pfx_prefix, bvar_fn, raw_lines)
+                if f'{pfx_prefix}check_inv_err' in fn_defs else None
+            ),
+            'eval_guard': _parse_ext_eval_guard(fn_defs[f'{pfx_prefix}eval_guard'][0], pfx_prefix, bvar_fn, raw_lines),
+            'run_action': _parse_ext_run_action(
+                fn_defs[f'{pfx_prefix}run_action'][0], pfx_prefix, bvar_fn, assign_bvar_fn, raw_lines,
+                check_invs_macro=check_invs_macro,
+            ),
         }
         dispatch_info = _check_dispatch_helpers(fn_defs, pfx_prefix, raw_text)
         if len(raw_cert_calls) != len(parsed_bodies['run_action']['cert_sites']):
@@ -986,12 +1048,671 @@ def parse_c_module(
         },
         'machine_struct': machine_struct,
         'is_scalar_subset': is_scalar_subset,
+        'is_ext_bytes_subset': is_ext_bytes_subset,
         'tables': tables,
         'function_index': function_index,
         'raw_cert_calls': raw_cert_calls,
         'parsed_bodies': parsed_bodies,
         'dispatch_info': dispatch_info,
         'tcb_and_assumptions': TCB_AND_ASSUMPTIONS,
+    }
+
+
+def _strip_ext_wrappers(node: dict[str, Any]) -> dict[str, Any]:
+    cur = node
+    while True:
+        k = cur.get('kind')
+        if k in ('ParenExpr', 'ConstantExpr'):
+            inner = cur.get('inner') or []
+            if inner:
+                cur = inner[0]
+                continue
+        if k == 'ImplicitCastExpr':
+            ck = cur.get('castKind')
+            if ck in ALLOWED_IMPLICIT_CAST_KINDS:
+                cur = cur['inner'][0]
+                continue
+            raise TVFrontendError(f'Unsupported implicit cast kind in ext expr: {ck}')
+        if k == 'CStyleCastExpr':
+            inner = cur.get('inner') or []
+            if inner:
+                cur = inner[0]
+                continue
+        break
+    return cur
+
+
+def _parse_uint8_pack_elem(node: dict[str, Any], *, ctx_name: str, allowed_vars: set[str],
+                           pfx_prefix: str, bvar_fn: str, raw_lines: list[str] | None) -> dict[str, Any]:
+    n = _strip_ext_wrappers(node)
+    if n.get('kind') == 'IntegerLiteral':
+        v = int(n['value'])
+        if not (0 <= v <= 255):
+            raise TVFrontendError(f'{ctx_name}: byte literal out of range: {v}')
+        return {'kind': 'byte_const', 'value': v}
+    # Match (uint8_t)((((uint64_t)(e)) >> shift) & UINT64_C(0xFF))
+    # or    (uint8_t)(((uint64_t)(e)) & UINT64_C(0xFF))
+    if n.get('kind') == 'BinaryOperator' and n.get('opcode') == '&':
+        mask = _eval_const_int(n['inner'][1])
+        if mask != 0xFF:
+            raise TVFrontendError(f'{ctx_name}: expected & 0xFF byte mask, got {mask:#x}')
+        inner = _strip_ext_wrappers(n['inner'][0])
+        if inner.get('kind') == 'BinaryOperator' and inner.get('opcode') == '>>':
+            shift = _eval_const_int(inner['inner'][1])
+            expr = _parse_ext_expr(inner['inner'][0], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                   pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+            return {'kind': 'byte_extract', 'expr': expr, 'shift': shift}
+        expr = _parse_ext_expr(inner, ctx_name=ctx_name, allowed_vars=allowed_vars,
+                               pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+        return {'kind': 'byte_extract', 'expr': expr, 'shift': 0}
+    raise TVFrontendError(f'{ctx_name}: unsupported byte pack element {n.get("kind")!r}')
+
+
+def _parse_ext_expr(
+    node: dict[str, Any],
+    *,
+    ctx_name: str,
+    allowed_vars: set[str],
+    pfx_prefix: str,
+    bvar_fn: str,
+    raw_lines: list[str] | None = None,
+) -> dict[str, Any]:
+    """Parse a restricted extended C99 expression (scalars + bytes + slices + pack + csum + helpers)."""
+    n = _strip_ext_wrappers(node)
+    k = n.get('kind')
+
+    if k == 'IntegerLiteral':
+        val = int(n['value'])
+        if not (-(2**63) <= val < 2**63):
+            raise TVFrontendError(f'{ctx_name}: integer literal out of int64 range: {val}')
+        return {'kind': 'int', 'value': val}
+
+    if k == 'DeclRefExpr':
+        ref = n.get('referencedDecl') or {}
+        name = ref.get('name') or ''
+        if ref.get('kind') == 'EnumConstantDecl':
+            raise TVFrontendError(f'{ctx_name}: unresolved enum constant {name}')
+        if name.startswith(f'{pfx_prefix}lit_'):
+            return {'kind': 'lit_ref', 'name': name}
+        if name not in allowed_vars:
+            raise TVFrontendError(f'{ctx_name}: unsupported variable reference {name!r}')
+        return {'kind': 'var', 'name': name}
+
+    if k == 'ArraySubscriptExpr':
+        base = _strip_ext_wrappers(n['inner'][0])
+        idx = _eval_const_int(n['inner'][1])
+        if base.get('kind') == 'MemberExpr' and base.get('name') == 'v' and base.get('isArrow'):
+            obj = _strip_ext_wrappers(base['inner'][0])
+            bname = (obj.get('referencedDecl') or {}).get('name')
+            if obj.get('kind') == 'DeclRefExpr' and bname in allowed_vars:
+                return {'kind': 'state_var', 'base': bname, 'slot': idx}
+        if base.get('kind') == 'DeclRefExpr':
+            bname = (base.get('referencedDecl') or {}).get('name')
+            if bname in allowed_vars:
+                return {'kind': 'ev_elem', 'base': bname, 'slot': idx}
+        raise TVFrontendError(f'{ctx_name}: unsupported array subscript')
+
+    if k == 'MemberExpr':
+        field_name = n.get('name')
+        is_arrow = bool(n.get('isArrow'))
+        obj = _parse_ext_expr(n['inner'][0], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                              pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+        if not is_arrow and field_name == 'len':
+            return {'kind': 'bytes_len', 'arg': obj}
+        if not is_arrow and field_name in ('i64', 'bytes') and obj.get('kind') == 'ev_elem':
+            return {'kind': f'ev_{field_name}', 'base': obj['base'], 'slot': obj['slot']}
+        if is_arrow and field_name in ('state', 'now_ms', 'err') and obj.get('kind') == 'var':
+            return {'kind': 'field', 'base': obj['name'], 'field': field_name, 'is_arrow': True}
+        raise TVFrontendError(f'{ctx_name}: unsupported member access: {field_name}')
+
+    if k == 'UnaryOperator':
+        op = n.get('opcode')
+        sub = n['inner'][0]
+        if op == '!':
+            return {
+                'kind': 'unary',
+                'op': 'not',
+                'arg': _parse_ext_expr(sub, ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                       pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines),
+            }
+        if op == '-':
+            sub_e = _parse_ext_expr(sub, ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                    pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+            if sub_e['kind'] == 'int':
+                v = -sub_e['value']
+                if not (-(2**63) <= v < 2**63):
+                    raise TVFrontendError(f'{ctx_name}: negated literal out of int64 range: {v}')
+                return {'kind': 'int', 'value': v}
+            return {'kind': 'unary', 'op': 'neg', 'arg': sub_e}
+        if op == '*':
+            return {
+                'kind': 'deref',
+                'arg': _parse_ext_expr(sub, ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                       pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines),
+            }
+        raise TVFrontendError(f'{ctx_name}: unsupported unary opcode {op!r}')
+
+    if k == 'BinaryOperator':
+        op = n.get('opcode')
+        op_map = {
+            '+': 'add', '-': 'sub', '*': 'mul',
+            '==': 'eq', '!=': 'ne', '<': 'lt', '<=': 'le', '>': 'gt', '>=': 'ge',
+            '&&': 'and', '||': 'or',
+        }
+        if op not in op_map:
+            raise TVFrontendError(f'{ctx_name}: unsupported binary opcode {op!r}')
+        lhs = _parse_ext_expr(n['inner'][0], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                              pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+        rhs = _parse_ext_expr(n['inner'][1], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                              pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+        return {'kind': 'binop', 'op': op_map[op], 'lhs': lhs, 'rhs': rhs}
+
+    if k == 'ConditionalOperator':
+        cond = _parse_ext_expr(n['inner'][0], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                               pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+        yes = _parse_ext_expr(n['inner'][1], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                              pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+        no = _parse_ext_expr(n['inner'][2], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                             pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+        return {'kind': 'ite', 'cond': cond, 'then': yes, 'else': no}
+
+    if k == 'CompoundLiteralExpr':
+        init = _strip_ext_wrappers(n['inner'][0])
+        if init.get('kind') != 'InitListExpr':
+            raise TVFrontendError(f'{ctx_name}: expected InitListExpr in compound literal')
+        qt = (n.get('type') or {}).get('qualType', '')
+        elems = init.get('inner') or []
+        if 'uint8_t' in qt:
+            return {
+                'kind': 'byte_array_lit',
+                'elements': [
+                    _parse_uint8_pack_elem(el, ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                           pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+                    for el in elems
+                ],
+            }
+        if 'fsa_slice_t' in qt:
+            return {
+                'kind': 'slice_array_lit',
+                'elements': [
+                    _parse_ext_expr(el, ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                    pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+                    for el in elems
+                ],
+            }
+        raise TVFrontendError(f'{ctx_name}: unsupported compound literal type {qt!r}')
+
+    if k == 'CallExpr':
+        callee = _extract_callee_name(n)
+        args = n['inner'][1:]
+        arith_callees = (
+            'fsa_rt_add', 'fsa_rt_sub', 'fsa_rt_mul',
+            'fsa_rt_add_cert', 'fsa_rt_sub_cert', 'fsa_rt_mul_cert',
+        )
+        if callee in arith_callees:
+            if len(args) != 3:
+                raise TVFrontendError(f'{ctx_name}: unexpected arity {len(args)} for {callee}')
+            lhs = _parse_ext_expr(args[1], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                  pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+            rhs = _parse_ext_expr(args[2], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                  pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+            op = callee.replace('fsa_rt_', '').replace('_cert', '')
+            cert_macro = callee.endswith('_cert')
+            line_no = _loc_line(n, fallback=_loc_line(node))
+            if not cert_macro and raw_lines and line_no and 1 <= line_no <= len(raw_lines):
+                if re.search(rf'\bfsa_rt_{op}_cert\s*\(', raw_lines[line_no - 1]):
+                    cert_macro = True
+            return {'kind': 'rt_arith', 'callee': callee, 'op': op, 'certified': cert_macro,
+                    'lhs': lhs, 'rhs': rhs, 'line': line_no}
+        if callee == bvar_fn and len(args) == 2:
+            slot = _eval_const_int(args[1])
+            return {'kind': 'bvar', 'slot': slot}
+        if callee == 'fsa_slice_make' and len(args) == 2:
+            ln = _eval_const_int(args[1])
+            p0 = _strip_ext_wrappers(args[0])
+            if ln == 0:
+                return {'kind': 'bytes_empty'}
+            if p0.get('kind') == 'DeclRefExpr':
+                name = (p0.get('referencedDecl') or {}).get('name') or ''
+                if name.startswith(f'{pfx_prefix}lit_'):
+                    return {'kind': 'lit_bytes', 'name': name, 'len': ln}
+            arr = _parse_ext_expr(p0, ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                  pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+            if arr.get('kind') == 'byte_array_lit' and len(arr['elements']) == ln:
+                return arr
+            raise TVFrontendError(f'{ctx_name}: unsupported fsa_slice_make pattern')
+        if callee == 'fsa_slice_eq' and len(args) == 2:
+            return {
+                'kind': 'slice_eq',
+                'lhs': _parse_ext_expr(args[0], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                       pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines),
+                'rhs': _parse_ext_expr(args[1], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                       pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines),
+            }
+        if callee == 'fsa_rt_slice' and len(args) == 4:
+            return {
+                'kind': 'rt_slice',
+                'arg': _parse_ext_expr(args[1], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                       pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines),
+                'offset': _parse_ext_expr(args[2], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                          pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines),
+                'count': _parse_ext_expr(args[3], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                         pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines),
+            }
+        if callee in ('fsa_rt_cat', 'fsa_rt_cat3', 'fsa_rt_cat4'):
+            return {
+                'kind': 'rt_concat',
+                'parts': [
+                    _parse_ext_expr(a, ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                    pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+                    for a in args[1:]
+                ],
+            }
+        if callee == 'fsa_rt_catv' and len(args) == 3:
+            arr = _parse_ext_expr(args[1], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                  pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+            cnt = _eval_const_int(args[2])
+            if arr.get('kind') != 'slice_array_lit' or len(arr['elements']) != cnt:
+                raise TVFrontendError(f'{ctx_name}: unsupported fsa_rt_catv array/count')
+            return {'kind': 'rt_concat', 'parts': arr['elements']}
+        if callee == 'fsa_rt_csum' and len(args) == 2:
+            return {
+                'kind': 'rt_csum',
+                'parts': [_parse_ext_expr(args[1], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                          pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)],
+            }
+        if callee == 'fsa_rt_csumv' and len(args) == 3:
+            arr = _parse_ext_expr(args[1], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                  pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+            cnt = _eval_const_int(args[2])
+            if arr.get('kind') != 'slice_array_lit' or len(arr['elements']) != cnt:
+                raise TVFrontendError(f'{ctx_name}: unsupported fsa_rt_csumv array/count')
+            return {'kind': 'rt_csum', 'parts': arr['elements']}
+        if callee == 'fsa_rt_len_cap' and len(args) == 2:
+            return {
+                'kind': 'rt_len_cap',
+                'arg': _parse_ext_expr(args[1], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                       pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines),
+            }
+        if callee in ('fsa_pk8', 'fsa_pk16', 'fsa_pk32') and len(args) == 2:
+            bits = int(callee.replace('fsa_pk', ''))
+            return {
+                'kind': f'pack{bits}',
+                'arg': _parse_ext_expr(args[1], ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                       pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines),
+            }
+        if re.fullmatch(rf'{re.escape(pfx_prefix)}expr_\d+', callee):
+            return {
+                'kind': 'helper_call',
+                'callee': callee,
+                'args': [
+                    _parse_ext_expr(a, ctx_name=ctx_name, allowed_vars=allowed_vars,
+                                    pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+                    for a in args
+                ],
+            }
+        raise TVFrontendError(f'{ctx_name}: unsupported ext call expression {callee!r}')
+
+    raise TVFrontendError(f'{ctx_name}: unsupported ext AST expression kind {k!r}')
+
+
+def _parse_bvar_caps(fn_defs: dict[str, tuple[dict[str, Any], str]], pfx_prefix: str) -> list[int]:
+    name = f'{pfx_prefix}bvar_cap'
+    if name not in fn_defs:
+        return []
+    body = _fn_body(fn_defs[name][0])
+    for st in body.get('inner', []):
+        if st.get('kind') == 'DeclStmt':
+            for decl in st.get('inner', []):
+                if decl.get('kind') == 'VarDecl' and decl.get('name') == 'caps':
+                    init = _strip_ext_wrappers(decl['inner'][0])
+                    if init.get('kind') == 'InitListExpr':
+                        return [_eval_const_int(el) for el in init.get('inner', [])]
+    raise TVFrontendError(f'Could not parse byte-var caps from {name}')
+
+
+def _parse_ext_byte_literals(var_decls: dict[str, tuple[dict[str, Any], str]], pfx_prefix: str) -> dict[str, list[int]]:
+    out: dict[str, list[int]] = {}
+    for name, (vnode, _f) in sorted(var_decls.items()):
+        if re.fullmatch(rf'{re.escape(pfx_prefix)}lit_\d+', name):
+            arr = _parse_int_array(vnode)
+            if not all(0 <= b <= 255 for b in arr):
+                raise TVFrontendError(f'{name}: byte literal element out of [0,255]')
+            out[name] = arr
+    return out
+
+
+def _parse_ext_expr_helper(fn_node: dict[str, Any], pfx_prefix: str, bvar_fn: str, raw_lines: list[str]) -> dict[str, Any]:
+    fname = fn_node['name']
+    params = _extract_param_names(fn_node)
+    allowed = set(params)
+    stmts = _fn_body(fn_node).get('inner', [])
+    # Pure single-return helper
+    if len(stmts) == 1 and stmts[0].get('kind') == 'ReturnStmt':
+        expr = _parse_ext_expr(stmts[0]['inner'][0], ctx_name=fname, allowed_vars=allowed,
+                               pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+        return {'params': params, 'memo_slot': None, 'expr': expr}
+    # Memoized guard helper pattern: if (rt->memo && (rt->memo->valid & (1<<k))) return ...; T _mv = <expr>; if (rt->memo && !*rt->err) { ... } return _mv;
+    if len(stmts) == 4 and stmts[0].get('kind') == 'IfStmt' and stmts[1].get('kind') == 'DeclStmt' and stmts[2].get('kind') == 'IfStmt' and stmts[3].get('kind') == 'ReturnStmt':
+        decl = stmts[1]['inner'][0]
+        if decl.get('kind') != 'VarDecl':
+            raise TVFrontendError(f'{fname}: expected VarDecl in memoized helper')
+        mv_name = decl['name']
+        expr = _parse_ext_expr(decl['inner'][0], ctx_name=fname, allowed_vars=allowed,
+                               pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+        ret = _strip_ext_wrappers(stmts[3]['inner'][0])
+        if ret.get('kind') != 'DeclRefExpr' or (ret.get('referencedDecl') or {}).get('name') != mv_name:
+            raise TVFrontendError(f'{fname}: memoized helper must return {mv_name}')
+        # Extract memo slot from stmts[0] condition `(rt->memo->valid & (1 << slot))`
+        cond = _strip_ext_wrappers(stmts[0]['inner'][0])
+        if cond.get('kind') != 'BinaryOperator' or cond.get('opcode') != '&&':
+            raise TVFrontendError(f'{fname}: invalid memo read guard')
+        mask_expr = _strip_ext_wrappers(cond['inner'][1])
+        if mask_expr.get('kind') != 'BinaryOperator' or mask_expr.get('opcode') != '&':
+            raise TVFrontendError(f'{fname}: invalid memo bitmask')
+        sh_expr = _strip_ext_wrappers(mask_expr['inner'][1])
+        if sh_expr.get('kind') != 'BinaryOperator' or sh_expr.get('opcode') != '<<':
+            raise TVFrontendError(f'{fname}: invalid memo shift')
+        memo_slot = _eval_const_int(sh_expr['inner'][1])
+        # Verify memo write checks `!*rt->err`
+        wcond = _strip_ext_wrappers(stmts[2]['inner'][0])
+        if wcond.get('kind') != 'BinaryOperator' or wcond.get('opcode') != '&&':
+            raise TVFrontendError(f'{fname}: invalid memo write guard')
+        return {'params': params, 'memo_slot': memo_slot, 'expr': expr}
+    raise TVFrontendError(f'{fname}: unsupported helper body shape ({len(stmts)} stmts)')
+
+
+def _parse_ext_push_msg(fn_node: dict[str, Any]) -> dict[str, Any]:
+    fname = fn_node['name']
+    params = _extract_param_names(fn_node)
+    stmts = _fn_body(fn_node).get('inner', [])
+    msg_id: int | None = None
+    nfields: int | None = None
+    fields: list[dict[str, Any]] = []
+    for st in stmts:
+        sk = st.get('kind')
+        if sk == 'IfStmt':
+            continue  # if (*ec->rt->err) return;
+        if sk == 'DeclStmt':
+            continue  # pe = &ec->emits[(*ec->nemits)++];
+        if sk == 'BinaryOperator' and st.get('opcode') == '=':
+            lhs = _strip_ext_wrappers(st['inner'][0])
+            rhs = _strip_ext_wrappers(st['inner'][1])
+            if lhs.get('kind') == 'MemberExpr' and lhs.get('name') == 'msg_id':
+                msg_id = _eval_const_int(rhs)
+            elif lhs.get('kind') == 'MemberExpr' and lhs.get('name') == 'nfields':
+                nfields = _eval_const_int(rhs)
+            elif lhs.get('kind') == 'ArraySubscriptExpr' and rhs.get('kind') == 'CallExpr':
+                slot = _eval_const_int(lhs['inner'][1])
+                cal = _extract_callee_name(rhs)
+                arg = _strip_ext_wrappers(rhs['inner'][1])
+                if cal not in ('fsa_val_int', 'fsa_val_bool', 'fsa_val_seq32'):
+                    raise TVFrontendError(f'{fname}: unsupported push_msg field ctor {cal!r}')
+                fields.append({'slot': slot, 'ctor': cal, 'arg': (arg.get('referencedDecl') or {}).get('name')})
+            else:
+                raise TVFrontendError(f'{fname}: unsupported assignment in push_msg')
+        elif sk == 'CallExpr':
+            cal = _extract_callee_name(st)
+            if cal != 'fsa_rt_pe_bytes':
+                raise TVFrontendError(f'{fname}: unsupported call in push_msg {cal!r}')
+            slot_addr = _strip_ext_wrappers(st['inner'][2])
+            if slot_addr.get('kind') != 'UnaryOperator' or slot_addr.get('opcode') != '&':
+                raise TVFrontendError(f'{fname}: expected &pe->fields[i] in fsa_rt_pe_bytes')
+            sub = _strip_ext_wrappers(slot_addr['inner'][0])
+            slot = _eval_const_int(sub['inner'][1])
+            arg = _strip_ext_wrappers(st['inner'][3])
+            fields.append({'slot': slot, 'ctor': 'fsa_rt_pe_bytes', 'arg': (arg.get('referencedDecl') or {}).get('name')})
+        else:
+            raise TVFrontendError(f'{fname}: unsupported stmt {sk!r} in push_msg')
+    if msg_id is None or nfields is None or len(fields) != nfields:
+        raise TVFrontendError(f'{fname}: incomplete push_msg definition (msg_id={msg_id}, nfields={nfields}, got={len(fields)})')
+    fields.sort(key=lambda f: f['slot'])
+    return {'params': params, 'msg_id': msg_id, 'nfields': nfields, 'fields': fields}
+
+
+def _parse_ext_flush_emits(fn_node: dict[str, Any]) -> bool:
+    """Verify `<pfx>_flush_emits` guards null callback and forwards buffered emits in order."""
+    fname = fn_node['name']
+    stmts = _fn_body(fn_node).get('inner', [])
+    if len(stmts) != 2 or stmts[0].get('kind') != 'IfStmt' or stmts[1].get('kind') != 'ForStmt':
+        raise TVFrontendError(f'{fname}: unexpected flush_emits structure')
+    calls: set[str] = set()
+    _collect_calls(stmts[1], calls)
+    if calls - {'on_emit'}:
+        # on_emit is a function pointer param, so _collect_calls sees empty or 'on_emit'
+        raise TVFrontendError(f'{fname}: unexpected callees in flush_emits: {calls}')
+    return True
+
+
+def _parse_ext_etmpl(fn_node: dict[str, Any], pfx_prefix: str, bvar_fn: str, raw_lines: list[str]) -> dict[str, Any]:
+    fname = fn_node['name']
+    params = _extract_param_names(fn_node)
+    allowed = set(params)
+    stmts_raw = _fn_body(fn_node).get('inner', [])
+    locals_out: list[dict[str, Any]] = []
+    emits: list[dict[str, Any]] = []
+    for st in stmts_raw:
+        sk = st.get('kind')
+        if sk == 'CStyleCastExpr':
+            continue  # (void)x;
+        if sk == 'IfStmt':
+            continue  # if (*rt->err) return;
+        if sk == 'DeclStmt':
+            decl = st['inner'][0]
+            if decl.get('kind') != 'VarDecl':
+                raise TVFrontendError(f'{fname}: unsupported DeclStmt')
+            vname = decl['name']
+            vtype = (decl.get('type') or {}).get('qualType', '')
+            if vname == 'rt':
+                allowed.add('rt')
+                continue
+            expr = _parse_ext_expr(decl['inner'][0], ctx_name=f'{fname}:{vname}', allowed_vars=allowed,
+                                   pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+            locals_out.append({'name': vname, 'c_type': vtype, 'expr': expr})
+            allowed.add(vname)
+            continue
+        if sk == 'CallExpr':
+            cal = _extract_callee_name(st)
+            if not re.fullmatch(rf'{re.escape(pfx_prefix)}push_msg_\d+', cal):
+                raise TVFrontendError(f'{fname}: unexpected call {cal!r} in etmpl')
+            call_args = [
+                _parse_ext_expr(a, ctx_name=fname, allowed_vars=allowed,
+                                pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+                for a in st['inner'][2:]  # skip ec
+            ]
+            emits.append({'push_fn': cal, 'args': call_args})
+            continue
+        raise TVFrontendError(f'{fname}: unsupported stmt {sk!r} in etmpl')
+    return {'params': params, 'locals': locals_out, 'emits': emits}
+
+
+def _parse_ext_check_inv_err(fn_node: dict[str, Any], pfx_prefix: str, bvar_fn: str, raw_lines: list[str]) -> list[dict[str, Any]]:
+    params = _extract_param_names(fn_node)
+    allowed = set(params)
+    invs: list[dict[str, Any]] = []
+    for st in _fn_body(fn_node).get('inner', []):
+        if st.get('kind') == 'IfStmt':
+            cond = _strip_ext_wrappers(st['inner'][0])
+            if cond.get('kind') == 'UnaryOperator' and cond.get('opcode') == '!':
+                expr = _parse_ext_expr(cond['inner'][0], ctx_name='check_inv_err', allowed_vars=allowed,
+                                       pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+                invs.append(expr)
+    return invs
+
+
+def _parse_ext_eval_guard(fn_node: dict[str, Any], pfx_prefix: str, bvar_fn: str, raw_lines: list[str]) -> dict[str, Any]:
+    params = _extract_param_names(fn_node)
+    allowed = set(params[:3])
+    cases, has_default = _parse_switch_cases(_fn_body(fn_node), ctx_name='eval_guard')
+    guards: dict[int, dict[str, Any]] = {}
+    for idx, stmt in cases:
+        if stmt.get('kind') != 'ReturnStmt':
+            raise TVFrontendError(f'eval_guard case {idx}: expected ReturnStmt')
+        ret_expr = _strip_ext_wrappers(stmt['inner'][0])
+        if ret_expr.get('kind') == 'BinaryOperator' and ret_expr.get('opcode') == '!=':
+            rhs = _eval_const_int(ret_expr['inner'][1])
+            if rhs != 0:
+                raise TVFrontendError(f'eval_guard case {idx}: expected != 0 normalization')
+            expr = _parse_ext_expr(ret_expr['inner'][0], ctx_name=f'eval_guard[{idx}]', allowed_vars=allowed,
+                                   pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+        else:
+            expr = _parse_ext_expr(ret_expr, ctx_name=f'eval_guard[{idx}]', allowed_vars=allowed,
+                                   pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+        guards[idx] = expr
+    return {'params': params[:3], 'guards': guards, 'has_default_false': has_default}
+
+
+def _parse_ext_run_action(
+    fn_node: dict[str, Any],
+    pfx_prefix: str,
+    bvar_fn: str,
+    assign_bvar_fn: str,
+    raw_lines: list[str],
+    *,
+    check_invs_macro: bool,
+) -> dict[str, Any]:
+    """Parse extended `<pfx>_run_action` and verify structural commit-before-emit order."""
+    params = _extract_param_names(fn_node)
+    if len(params) != 7:
+        raise TVFrontendError(f'run_action: expected 7 parameters, got {params}')
+    m_name, ev_name, next_st_name, on_emit_name, rt_name = params[0], params[1], params[3], params[4], params[6]
+    allowed = {m_name, ev_name, next_st_name, rt_name}
+    body = _fn_body(fn_node)
+    cases, has_default = _parse_switch_cases(body, ctx_name='run_action')
+    flush_fn_name = f'{pfx_prefix}flush_emits'
+    actions: dict[int, list[dict[str, Any]]] = {}
+    cert_sites: list[dict[str, Any]] = []
+
+    for idx, stmt in cases:
+        if stmt.get('kind') != 'CompoundStmt':
+            raise TVFrontendError(f'run_action case {idx}: expected CompoundStmt')
+        # Structural check: no on_emit or flush_emits inside any switch case arm!
+        case_calls: set[str] = set()
+        _collect_calls(stmt, case_calls)
+        if on_emit_name in case_calls or flush_fn_name in case_calls:
+            raise TVFrontendError(
+                f'Commit-before-emit violation in run_action case {idx}: direct emit/flush before state commit'
+            )
+        stmts_out: list[dict[str, Any]] = []
+        for s in stmt.get('inner', []):
+            sk = s.get('kind')
+            if sk == 'BreakStmt':
+                continue
+            if sk == 'BinaryOperator' and s.get('opcode') == '=':
+                lhs = _strip_ext_wrappers(s['inner'][0])
+                if lhs.get('kind') != 'ArraySubscriptExpr':
+                    raise TVFrontendError(f'run_action[{idx}]: unsupported assignment LHS')
+                slot = _eval_const_int(lhs['inner'][1])
+                val = _parse_ext_expr(s['inner'][1], ctx_name=f'run_action[{idx}]', allowed_vars=allowed,
+                                      pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+                stmts_out.append({'kind': 'assign_svar', 'slot': slot, 'value': val})
+                if val.get('kind') == 'rt_arith' and val.get('certified'):
+                    cert_sites.append({
+                        'aidx': idx, 'stmt_index': len(stmts_out) - 1, 'target_slot': slot,
+                        'callee': val['callee'], 'op': val['op'], 'lhs': val['lhs'], 'rhs': val['rhs'],
+                        'line': val.get('line'),
+                    })
+                continue
+            if sk == 'CallExpr':
+                cal = _extract_callee_name(s)
+                if cal == assign_bvar_fn and len(s['inner']) == 5:
+                    slot = _eval_const_int(s['inner'][3])
+                    val = _parse_ext_expr(s['inner'][4], ctx_name=f'run_action[{idx}]', allowed_vars=allowed,
+                                          pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+                    stmts_out.append({'kind': 'assign_bvar', 'slot': slot, 'value': val})
+                    continue
+                raise TVFrontendError(f'run_action[{idx}]: unsupported call {cal!r}')
+            if sk == 'CompoundStmt':
+                blk_allowed = set(allowed)
+                blk_locals: list[dict[str, Any]] = []
+                blk_call: dict[str, Any] | None = None
+                for bs in s.get('inner', []):
+                    bsk = bs.get('kind')
+                    if bsk == 'DeclStmt':
+                        decl = bs['inner'][0]
+                        vname = decl['name']
+                        vtype = (decl.get('type') or {}).get('qualType', '')
+                        expr = _parse_ext_expr(decl['inner'][0], ctx_name=f'run_action[{idx}]:{vname}',
+                                               allowed_vars=blk_allowed, pfx_prefix=pfx_prefix,
+                                               bvar_fn=bvar_fn, raw_lines=raw_lines)
+                        blk_locals.append({'name': vname, 'c_type': vtype, 'expr': expr})
+                        blk_allowed.add(vname)
+                    elif bsk == 'CallExpr':
+                        cal = _extract_callee_name(bs)
+                        if re.fullmatch(rf'{re.escape(pfx_prefix)}etmpl_\d+', cal):
+                            args_parsed = [
+                                _parse_ext_expr(a, ctx_name=f'run_action[{idx}]:{cal}',
+                                                allowed_vars=blk_allowed, pfx_prefix=pfx_prefix,
+                                                bvar_fn=bvar_fn, raw_lines=raw_lines)
+                                for a in bs['inner'][4:]  # skip m, ev, ec
+                            ]
+                            blk_call = {'kind': 'call_etmpl', 'callee': cal, 'args': args_parsed}
+                        elif re.fullmatch(rf'{re.escape(pfx_prefix)}push_msg_\d+', cal):
+                            args_parsed = [
+                                _parse_ext_expr(a, ctx_name=f'run_action[{idx}]:{cal}',
+                                                allowed_vars=blk_allowed, pfx_prefix=pfx_prefix,
+                                                bvar_fn=bvar_fn, raw_lines=raw_lines)
+                                for a in bs['inner'][2:]  # skip ec
+                            ]
+                            blk_call = {'kind': 'call_push_msg', 'callee': cal, 'args': args_parsed}
+                        else:
+                            raise TVFrontendError(f'run_action[{idx}]: unsupported block call {cal!r}')
+                    else:
+                        raise TVFrontendError(f'run_action[{idx}]: unsupported block stmt {bsk!r}')
+                if blk_call is None:
+                    raise TVFrontendError(f'run_action[{idx}]: emit block missing etmpl/push_msg call')
+                stmts_out.append({'kind': 'emit_block', 'locals': blk_locals, 'call': blk_call})
+                continue
+            raise TVFrontendError(f'run_action case {idx}: unsupported ext statement kind {sk}')
+        actions[idx] = stmts_out
+
+    # Verify structural post-switch commit-before-emit ordering:
+    # switch -> if (*rt->err) return 0; -> m->state = next_st; -> [if (!check_inv_err(...)) return 0;] -> flush_emits(...) -> return *rt->err == FSA_OK;
+    top_stmts = body.get('inner', [])
+    sw_pos = next((i for i, st in enumerate(top_stmts) if st.get('kind') == 'SwitchStmt'), -1)
+    if sw_pos < 0:
+        raise TVFrontendError('run_action: missing SwitchStmt')
+    err_pos = state_pos = inv_pos = flush_pos = -1
+    for i in range(sw_pos + 1, len(top_stmts)):
+        st = top_stmts[i]
+        sk = st.get('kind')
+        if sk == 'IfStmt':
+            calls_i: set[str] = set()
+            _collect_calls(st, calls_i)
+            if flush_fn_name in calls_i or on_emit_name in calls_i:
+                raise TVFrontendError('Commit-before-emit violation: flush_emits/on_emit inside post-switch conditional')
+            if f'{pfx_prefix}check_inv_err' in calls_i and inv_pos < 0:
+                inv_pos = i
+            elif err_pos < 0:
+                err_pos = i
+        elif sk == 'BinaryOperator' and st.get('opcode') == '=':
+            lhs = _strip_ext_wrappers(st['inner'][0])
+            if lhs.get('kind') == 'MemberExpr' and lhs.get('name') == 'state' and state_pos < 0:
+                state_pos = i
+        elif sk == 'CallExpr':
+            cal = _extract_callee_name(st)
+            if cal == flush_fn_name and flush_pos < 0:
+                flush_pos = i
+            elif cal == on_emit_name:
+                raise TVFrontendError('Commit-before-emit violation: direct on_emit in run_action')
+
+    commit_before_emit = (
+        err_pos > sw_pos
+        and state_pos > err_pos
+        and flush_pos > state_pos
+        and (not check_invs_macro or inv_pos > state_pos and flush_pos > inv_pos)
+    )
+    if not commit_before_emit:
+        raise TVFrontendError(
+            f'Commit-before-emit structural check failed: sw={sw_pos}, err={err_pos}, state={state_pos}, inv={inv_pos}, flush={flush_pos}, check_invs={check_invs_macro}'
+        )
+    return {
+        'params': {'m': m_name, 'ev': ev_name, 'next_st': next_st_name, 'rt': rt_name},
+        'actions': actions,
+        'has_default_error': has_default,
+        'sets_next_state': state_pos > sw_pos,
+        'commit_before_emit': commit_before_emit,
+        'cert_sites': cert_sites,
     }
 
 

@@ -40,7 +40,7 @@ AXIOM_LINE_RE = re.compile(r"^'([^']+)' depends on axioms: \[([^\]]*)\]\s*$")
 NO_AXIOM_LINE_RE = re.compile(r"^'([^']+)' does not depend on any axioms\s*$")
 HERE = Path(__file__).resolve().parent
 LEAN_DIR = HERE / 'lean'
-TV_MODULES = ('TVRuntime', 'TVCore')
+TV_MODULES = ('TVRuntime', 'TVCore', 'TVExtCore')
 
 
 class TVCheckError(ValueError):
@@ -1765,6 +1765,21 @@ def run_tv_check(
         raise TVCheckError(f'C source SHA-256 mismatch: {actual_c_sha} != {expected_c_sha256}')
 
     model = load(model_p)
+    if not model.get('timers') and (model.get('messages') or any(v.get('type') == 'bytes' for v in model.get('variables', {}).values())):
+        from .tv_ext_check import run_ext_bytes_tv_check
+        return run_ext_bytes_tv_check(
+            model_path=model_p,
+            model=model,
+            c_source=c_p,
+            include_dirs=include_dirs,
+            config_mode=config_mode,
+            lean_bin=lean_bin,
+            out_dir=out_dir,
+            clang_bin=clang_bin,
+            module_id=module_id,
+            extra_defines=extra_defines,
+            base_oleans_dir=base_oleans_dir,
+        )
     if model.get('timers') or model.get('messages') or any(v.get('type') == 'bytes' for v in model.get('variables', {}).values()):
         raise TVCheckError(f'{model_p.name} is outside current scalar timer-free TV subset')
 
