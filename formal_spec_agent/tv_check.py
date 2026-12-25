@@ -177,6 +177,8 @@ def _verify_bounds_cert(
     model_data: dict[str, Any],
     parsed_fast: dict[str, Any],
     formal_framework_path: Path | None,
+    *,
+    scalar_only: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Verify `bounds-cert.json` bindings and map every `*_cert` AST call site to certified vars."""
     cert = json.loads(bounds_cert_path.read_text(encoding='utf-8'))
@@ -211,7 +213,13 @@ def _verify_bounds_cert(
                 f'bounds-cert proof_manifest_sha256 mismatch for {matched_id}'
             )
 
-    var_names = list(model_data.get('variables', {}).keys())
+    if scalar_only:
+        var_names = [
+            vn for vn, vdef in model_data.get('variables', {}).items()
+            if vdef.get('type') != 'bytes'
+        ]
+    else:
+        var_names = list(model_data.get('variables', {}).keys())
     int_bounds = matched_entry.get('int_bounds', {})
     cert_sites = parsed_fast['parsed_bodies']['run_action']['cert_sites']
     raw_cert_calls = parsed_fast.get('raw_cert_calls', [])
@@ -1765,6 +1773,23 @@ def run_tv_check(
         raise TVCheckError(f'C source SHA-256 mismatch: {actual_c_sha} != {expected_c_sha256}')
 
     model = load(model_p)
+    if model.get('timers'):
+        from .tv_ext_timed_check import run_ext_timed_tv_check
+        return run_ext_timed_tv_check(
+            model_path=model_p,
+            model=model,
+            c_source=c_p,
+            include_dirs=include_dirs,
+            config_mode=config_mode,
+            lean_bin=lean_bin,
+            out_dir=out_dir,
+            clang_bin=clang_bin,
+            bounds_cert_path=bounds_cert_path,
+            formal_framework_path=formal_framework_path,
+            module_id=module_id,
+            extra_defines=extra_defines,
+            base_oleans_dir=base_oleans_dir,
+        )
     if not model.get('timers') and (model.get('messages') or any(v.get('type') == 'bytes' for v in model.get('variables', {}).values())):
         from .tv_ext_check import run_ext_bytes_tv_check
         return run_ext_bytes_tv_check(

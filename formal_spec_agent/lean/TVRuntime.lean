@@ -280,4 +280,45 @@ theorem fsaAssignBvar_exceed (cap : Nat) (old src : Bytes) (hgt : src.length > c
   unfold fsaAssignBvar
   simp [hgt]
 
+/-! ### Timer arming helper (`<pfx>_arm_tmr` in generated C99) -/
+
+/-- Mirrors `<pfx>_arm_tmr`:
+    `if (*rt->err) return; if (delay <= 0) { *rt->err = FSA_ERR_TIMER_DELAY; return; }`
+    `m->due[ti] = fsa_rt_add(rt, m->now_ms, delay); if (!*rt->err) m->active[ti] = 1U;` -/
+def fsaArmTimerVal (nowMs delay err : Int) (oldActive : Bool) (oldDue : Int) : Bool × Int × Int :=
+  if err ≠ FSA_OK then (oldActive, oldDue, err)
+  else if delay ≤ 0 then (oldActive, oldDue, FSA_ERR_TIMER_DELAY)
+  else
+    let (nd, e1) := fsaAdd nowMs delay err
+    if e1 ≠ FSA_OK then (oldActive, nd, e1)
+    else (true, nd, FSA_OK)
+
+theorem fsaArmTimerVal_ok (nowMs delay : Int) (oldActive : Bool) (oldDue : Int)
+    (hpos : 0 < delay) (hsum : inI64 (nowMs + delay)) :
+    fsaArmTimerVal nowMs delay FSA_OK oldActive oldDue = (true, nowMs + delay, FSA_OK) := by
+  unfold fsaArmTimerVal
+  have hnotle : ¬ delay ≤ 0 := by omega
+  simp only [ne_eq, not_true_eq_false, ↓reduceIte, hnotle]
+  rw [fsaAdd_no_overflow nowMs delay hsum]
+  simp
+
+theorem fsaArmTimerVal_bad_delay (nowMs delay : Int) (oldActive : Bool) (oldDue : Int)
+    (hle : delay ≤ 0) :
+    fsaArmTimerVal nowMs delay FSA_OK oldActive oldDue = (oldActive, oldDue, FSA_ERR_TIMER_DELAY) := by
+  unfold fsaArmTimerVal
+  simp [hle]
+
+theorem fsaArmTimerVal_overflow (nowMs delay : Int) (oldActive : Bool) (oldDue : Int)
+    (hpos : 0 < delay) (hnow : inI64 nowMs) (hdel : inI64 delay) (hover : ¬ inI64 (nowMs + delay)) :
+    fsaArmTimerVal nowMs delay FSA_OK oldActive oldDue = (oldActive, 0, FSA_ERR_OVERFLOW) := by
+  unfold fsaArmTimerVal
+  have hnotle : ¬ delay ≤ 0 := by omega
+  simp only [ne_eq, not_true_eq_false, ↓reduceIte, hnotle]
+  rw [fsaAdd_overflow nowMs delay hnow hdel hover]
+  simp [FSA_OK, FSA_ERR_OVERFLOW]
+
+theorem fsaConcatv_ok_of_le (byteCap : Nat) (parts : List Bytes) (hcap : parts.flatten.length ≤ byteCap) :
+    fsaConcatv byteCap parts FSA_OK = (parts.flatten, FSA_OK) :=
+  fsaConcatv_ok byteCap parts hcap
+
 end FormalSpecAgent.TVRuntime

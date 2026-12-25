@@ -32,7 +32,7 @@ ALLOWED_IMPLICIT_CAST_KINDS = frozenset({
 })
 
 SYSTEM_RUNTIME_EXTERNS = frozenset({
-    'memset', 'memcpy', 'memmove', 'memcmp',
+    'memset', 'memcpy', 'memmove', 'memcmp', 'strcmp',
 })
 
 KNOWN_RUNTIME_HELPERS = frozenset({
@@ -740,6 +740,182 @@ def _detect_abi_widths(clang: str, cflags: list[str]) -> dict[str, Any]:
     }
 
 
+def _parse_string_array(var_node: dict[str, Any]) -> list[str]:
+    inits = var_node.get('inner') or []
+    if not inits:
+        raise TVFrontendError(f'Array {var_node.get("name")} has no initializer')
+    init = _strip_wrappers(inits[0], allow_integral_cast=False)
+    if init.get('kind') != 'InitListExpr':
+        raise TVFrontendError(f'Array {var_node.get("name")} initializer is not InitListExpr')
+    out: list[str] = []
+    for el in init.get('inner') or []:
+        node = _strip_wrappers(el, allow_integral_cast=False)
+        if node.get('kind') != 'StringLiteral':
+            raise TVFrontendError(f'Array {var_node.get("name")} element is not StringLiteral: {node.get("kind")}')
+        raw = node.get('value', '')
+        if isinstance(raw, str) and len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+            out.append(json.loads(raw))
+        else:
+            out.append(str(raw))
+    return out
+
+
+def _find_all_nodes(node: Any, kind: str, out: list[dict[str, Any]]) -> None:
+    if isinstance(node, dict):
+        if node.get('kind') == kind:
+            out.append(node)
+        for ch in node.get('inner') or []:
+            _find_all_nodes(ch, kind, out)
+    elif isinstance(node, list):
+        for ch in node:
+            _find_all_nodes(ch, kind, out)
+
+
+def _parse_ext_timer_info(
+    fn_defs: dict[str, tuple[dict[str, Any], str]],
+    var_decls: dict[str, tuple[dict[str, Any], str]],
+    pfx_prefix: str,
+    num_timers: int,
+) -> dict[str, Any]:
+    """Parse timer tables and verify structural timer scheduling rules from Clang AST."""
+    te_name = f'{pfx_prefix}timer_events'
+    tn_name = f'{pfx_prefix}timer_names'
+    if te_name not in var_decls or tn_name not in var_decls:
+        raise TVFrontendError(f'Missing timer tables: {te_name} / {tn_name}')
+    timer_events = _parse_int_array(var_decls[te_name][0])
+    timer_names = _parse_string_array(var_decls[tn_name][0])
+    if len(timer_events) != num_timers or len(timer_names) != num_timers:
+        raise TVFrontendError(
+            f'Timer table length mismatch: num_timers={num_timers}, events={len(timer_events)}, names={len(timer_names)}'
+        )
+
+    # Check arm_tmr helper
+    arm_fn = f'{pfx_prefix}arm_tmr'
+    arm_verified = False
+    if arm_fn in fn_defs:
+        arm_body = _fn_body(fn_defs[arm_fn][0])
+        arm_calls: set[str] = set()
+        _collect_calls(arm_body, arm_calls)
+        has_delay_le0 = False
+        has_active_set = False
+        for if_n in [s for s in arm_body.get('inner', []) if s.get('kind') == 'IfStmt']:
+            cond = _strip_ext_wrappers(if_n['inner'][0])
+            if cond.get('kind') == 'BinaryOperator' and cond.get('opcode') == '<=':
+                has_delay_le0 = True
+            assigns: list[dict[str, Any]] = []
+            _find_all_nodes(if_n, 'BinaryOperator', assigns)
+            for asn in assigns:
+                if asn.get('opcode') == '=':
+                    lhs = _strip_ext_wrappers(asn['inner'][0])
+                    if lhs.get('kind') == 'ArraySubscriptExpr':
+                        base = _strip_ext_wrappers(lhs['inner'][0])
+                        if base.get('kind') == 'MemberExpr' and base.get('name') == 'active':
+                            has_active_set = True
+        arm_verified = has_delay_le0 and has_active_set and ('fsa_rt_add' in arm_calls)
+    if not arm_verified:
+        raise TVFrontendError(f'{arm_fn}: missing or unverified timer arming logic')
+
+    # Check fire cancels expiring timer before run_action
+    fire_fn = f'{pfx_prefix}fire'
+    expiring_cancels = False
+    if fire_fn in fn_defs:
+        fire_stmts = _fn_body(fn_defs[fire_fn][0]).get('inner', [])
+        cancel_pos = -1
+        run_pos = -1
+        for i, st in enumerate(fire_stmts):
+            calls_i: set[str] = set()
+            _collect_calls(st, calls_i)
+            if f'{pfx_prefix}run_action' in calls_i and run_pos < 0:
+                run_pos = i
+            if st.get('kind') == 'IfStmt':
+                cond = _strip_ext_wrappers(st['inner'][0])
+                if cond.get('kind') == 'BinaryOperator' and cond.get('opcode') == '>=':
+                    bins: list[dict[str, Any]] = []
+                    _find_all_nodes(st['inner'][1], 'BinaryOperator', bins)
+                    for b in bins:
+                        if b.get('opcode') == '=':
+                            lhs = _strip_ext_wrappers(b['inner'][0])
+                            if lhs.get('kind') == 'ArraySubscriptExpr':
+                                base = _strip_ext_wrappers(lhs['inner'][0])
+                                if base.get('kind') == 'MemberExpr' and base.get('name') == 'active':
+                                    if _eval_const_int(b['inner'][1]) == 0:
+                                        cancel_pos = i
+        expiring_cancels = (cancel_pos >= 0 and run_pos > cancel_pos)
+
+    # Check advance_one due comparison operator (> vs >=) and strcmp tie-break (< vs >)
+    adv_one_fn = f'{pfx_prefix}advance_one'
+    if adv_one_fn not in fn_defs:
+        raise TVFrontendError(f'Missing {adv_one_fn}')
+    adv_one_body = _fn_body(fn_defs[adv_one_fn][0])
+    due_gt_strict: bool | None = None
+    tie_break_lt: bool | None = None
+    mono_check = False
+    bins_all: list[dict[str, Any]] = []
+    _find_all_nodes(adv_one_body, 'BinaryOperator', bins_all)
+    for b in bins_all:
+        op = b.get('opcode')
+        if op in ('>', '>=') and due_gt_strict is None:
+            lhs = _strip_ext_wrappers(b['inner'][0])
+            if lhs.get('kind') == 'ArraySubscriptExpr':
+                base = _strip_ext_wrappers(lhs['inner'][0])
+                if base.get('kind') == 'MemberExpr' and base.get('name') == 'due':
+                    due_gt_strict = (op == '>')
+        if op in ('<', '>') and tie_break_lt is None:
+            lhs = _strip_ext_wrappers(b['inner'][0])
+            if lhs.get('kind') == 'CallExpr' and _extract_callee_name(lhs) == 'strcmp':
+                rhs_val = _eval_const_int(b['inner'][1])
+                if rhs_val == 0:
+                    tie_break_lt = (op == '<')
+        if op == '<' and not mono_check:
+            rhs = _strip_ext_wrappers(b['inner'][1])
+            if rhs.get('kind') == 'MemberExpr' and rhs.get('name') == 'now_ms':
+                mono_check = True
+    if due_gt_strict is None:
+        raise TVFrontendError(f'{adv_one_fn}: could not verify due comparison operator')
+    if tie_break_lt is None and num_timers > 1:
+        raise TVFrontendError(f'{adv_one_fn}: could not verify strcmp tie-break operator')
+    if tie_break_lt is None:
+        tie_break_lt = True
+
+    # Check advance max_timer_steps bound
+    adv_fn = f'{pfx_prefix}advance'
+    if adv_fn not in fn_defs:
+        raise TVFrontendError(f'Missing {adv_fn}')
+    adv_body = _fn_body(fn_defs[adv_fn][0])
+    max_timer_steps: int | None = None
+    adv_bins: list[dict[str, Any]] = []
+    _find_all_nodes(adv_body, 'BinaryOperator', adv_bins)
+    for b in adv_bins:
+        if b.get('opcode') == '>=':
+            lhs = _strip_ext_wrappers(b['inner'][0])
+            if lhs.get('kind') == 'DeclRefExpr' and (lhs.get('referencedDecl') or {}).get('name') == 'steps':
+                max_timer_steps = _eval_const_int(b['inner'][1])
+                break
+    if max_timer_steps is None:
+        raise TVFrontendError(f'{adv_fn}: could not determine max_timer_steps bound')
+
+    # Verify next_due_ms loops over timers
+    nd_fn = f'{pfx_prefix}next_due_ms'
+    if nd_fn not in fn_defs:
+        raise TVFrontendError(f'Missing {nd_fn}')
+    nd_loops: list[dict[str, Any]] = []
+    _find_all_nodes(_fn_body(fn_defs[nd_fn][0]), 'ForStmt', nd_loops)
+    nd_verified = bool(nd_loops)
+
+    return {
+        'num_timers': num_timers,
+        'timer_events': timer_events,
+        'timer_names': timer_names,
+        'arm_tmr_verified': arm_verified,
+        'expiring_cancels_active': expiring_cancels,
+        'due_gt_strict': due_gt_strict,
+        'tie_break_lt': tie_break_lt,
+        'advance_one_has_mono_check': mono_check,
+        'max_timer_steps': max_timer_steps,
+        'next_due_ms_verified': nd_verified,
+    }
+
+
 def _check_dispatch_helpers(fn_defs: dict[str, tuple[dict[str, Any], str]], pfx: str, raw_text: str) -> dict[str, Any]:
     """Verify structural invariants of scalar scheduler functions via Clang AST."""
     def _must(name: str) -> dict[str, Any]:
@@ -751,7 +927,10 @@ def _check_dispatch_helpers(fn_defs: dict[str, tuple[dict[str, Any], str]], pfx:
     nd_stmts = [s for s in nd_body.get('inner', []) if s.get('kind') == 'ReturnStmt']
     nd_const = None
     if len(nd_stmts) == 1:
-        nd_const = _eval_const_int(nd_stmts[0]['inner'][0])
+        try:
+            nd_const = _eval_const_int(nd_stmts[0]['inner'][0])
+        except TVFrontendError:
+            nd_const = None
 
     adv_one_calls: set[str] = set()
     _collect_calls(_must(f'{pfx}advance_one'), adv_one_calls)
@@ -959,6 +1138,7 @@ def parse_c_module(
     num_msgs = macros.get(f'{inferred_prefix.upper()}_NUM_MESSAGES', -1)
     is_scalar_subset = (num_bvars == 0 and num_timers == 0 and num_msgs == 0)
     is_ext_bytes_subset = (num_timers == 0 and (num_bvars > 0 or num_msgs > 0))
+    is_ext_timed_subset = (num_timers > 0)
 
     parsed_bodies: dict[str, Any] | None = None
     dispatch_info: dict[str, Any] | None = None
@@ -981,7 +1161,7 @@ def parse_c_module(
             raise TVFrontendError(
                 f'Cert call site mismatch in {c_path.name}: raw={len(raw_cert_calls)} vs ast={len(parsed_bodies["run_action"]["cert_sites"])}'
             )
-    elif is_ext_bytes_subset:
+    elif is_ext_bytes_subset or is_ext_timed_subset:
         bvar_fn = f'{pfx_prefix}bvar'
         assign_bvar_fn = f'{pfx_prefix}assign_bvar'
         check_invs_macro = int(macros.get(f'{inferred_prefix.upper()}_CHECK_INVARIANTS', 0) or 0) != 0
@@ -1004,14 +1184,19 @@ def parse_c_module(
         )
         if num_msgs > 0 and not flush_ok:
             raise TVFrontendError(f'{c_path.name}: missing or invalid {pfx_prefix}flush_emits')
+        timer_info = (
+            _parse_ext_timer_info(fn_defs, var_decls, pfx_prefix, num_timers)
+            if is_ext_timed_subset else None
+        )
         parsed_bodies = {
-            'subset': 'ext_bytes',
+            'subset': 'ext_timed' if is_ext_timed_subset else 'ext_bytes',
             'bvar_caps': bvar_caps,
             'byte_literals': byte_literals,
             'expr_helpers': expr_helpers,
             'push_msgs': push_msgs,
             'etmpls': etmpls,
             'flush_emits_verified': flush_ok,
+            'timer_info': timer_info,
             'init': _parse_init_body(fn_defs[f'{pfx_prefix}init'][0], raw_lines),
             'check_inv_err': (
                 _parse_ext_check_inv_err(fn_defs[f'{pfx_prefix}check_inv_err'][0], pfx_prefix, bvar_fn, raw_lines)
@@ -1021,6 +1206,8 @@ def parse_c_module(
             'run_action': _parse_ext_run_action(
                 fn_defs[f'{pfx_prefix}run_action'][0], pfx_prefix, bvar_fn, assign_bvar_fn, raw_lines,
                 check_invs_macro=check_invs_macro,
+                allow_timers=is_ext_timed_subset,
+                etmpl_meta=etmpls,
             ),
         }
         dispatch_info = _check_dispatch_helpers(fn_defs, pfx_prefix, raw_text)
@@ -1049,6 +1236,7 @@ def parse_c_module(
         'machine_struct': machine_struct,
         'is_scalar_subset': is_scalar_subset,
         'is_ext_bytes_subset': is_ext_bytes_subset,
+        'is_ext_timed_subset': is_ext_timed_subset,
         'tables': tables,
         'function_index': function_index,
         'raw_cert_calls': raw_cert_calls,
@@ -1488,9 +1676,17 @@ def _parse_ext_etmpl(fn_node: dict[str, Any], pfx_prefix: str, bvar_fn: str, raw
     fname = fn_node['name']
     params = _extract_param_names(fn_node)
     allowed = set(params)
+    # Determine number of leading non-value context params (`m`, `ev`, `ec`).
+    lead_skip = 0
+    for pn in params:
+        if pn in ('m', 'ev', 'ec') or pn.startswith('_m') or pn.startswith('_ev') or pn.startswith('_ec'):
+            lead_skip += 1
+        else:
+            break
     stmts_raw = _fn_body(fn_node).get('inner', [])
     locals_out: list[dict[str, Any]] = []
     emits: list[dict[str, Any]] = []
+    rt_name = 'rt'
     for st in stmts_raw:
         sk = st.get('kind')
         if sk == 'CStyleCastExpr':
@@ -1503,9 +1699,12 @@ def _parse_ext_etmpl(fn_node: dict[str, Any], pfx_prefix: str, bvar_fn: str, raw
                 raise TVFrontendError(f'{fname}: unsupported DeclStmt')
             vname = decl['name']
             vtype = (decl.get('type') or {}).get('qualType', '')
-            if vname == 'rt':
-                allowed.add('rt')
-                continue
+            if 'fsa_rt_ctx_t' in vtype and decl.get('inner'):
+                init_n = _strip_ext_wrappers(decl['inner'][0])
+                if init_n.get('kind') == 'MemberExpr' and init_n.get('name') == 'rt':
+                    rt_name = vname
+                    allowed.add(vname)
+                    continue
             expr = _parse_ext_expr(decl['inner'][0], ctx_name=f'{fname}:{vname}', allowed_vars=allowed,
                                    pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
             locals_out.append({'name': vname, 'c_type': vtype, 'expr': expr})
@@ -1523,7 +1722,7 @@ def _parse_ext_etmpl(fn_node: dict[str, Any], pfx_prefix: str, bvar_fn: str, raw
             emits.append({'push_fn': cal, 'args': call_args})
             continue
         raise TVFrontendError(f'{fname}: unsupported stmt {sk!r} in etmpl')
-    return {'params': params, 'locals': locals_out, 'emits': emits}
+    return {'params': params, 'lead_skip': lead_skip, 'rt_name': rt_name, 'locals': locals_out, 'emits': emits}
 
 
 def _parse_ext_check_inv_err(fn_node: dict[str, Any], pfx_prefix: str, bvar_fn: str, raw_lines: list[str]) -> list[dict[str, Any]]:
@@ -1570,6 +1769,8 @@ def _parse_ext_run_action(
     raw_lines: list[str],
     *,
     check_invs_macro: bool,
+    allow_timers: bool = False,
+    etmpl_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Parse extended `<pfx>_run_action` and verify structural commit-before-emit order."""
     params = _extract_param_names(fn_node)
@@ -1580,6 +1781,7 @@ def _parse_ext_run_action(
     body = _fn_body(fn_node)
     cases, has_default = _parse_switch_cases(body, ctx_name='run_action')
     flush_fn_name = f'{pfx_prefix}flush_emits'
+    arm_fn_name = f'{pfx_prefix}arm_tmr'
     actions: dict[int, list[dict[str, Any]]] = {}
     cert_sites: list[dict[str, Any]] = []
 
@@ -1602,7 +1804,14 @@ def _parse_ext_run_action(
                 lhs = _strip_ext_wrappers(s['inner'][0])
                 if lhs.get('kind') != 'ArraySubscriptExpr':
                     raise TVFrontendError(f'run_action[{idx}]: unsupported assignment LHS')
+                base = _strip_ext_wrappers(lhs['inner'][0])
                 slot = _eval_const_int(lhs['inner'][1])
+                if allow_timers and base.get('kind') == 'MemberExpr' and base.get('name') == 'active':
+                    rval = _eval_const_int(s['inner'][1])
+                    if rval != 0:
+                        raise TVFrontendError(f'run_action[{idx}]: expected 0 for timer cancel, got {rval}')
+                    stmts_out.append({'kind': 'cancel_timer', 'timer': slot})
+                    continue
                 val = _parse_ext_expr(s['inner'][1], ctx_name=f'run_action[{idx}]', allowed_vars=allowed,
                                       pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
                 stmts_out.append({'kind': 'assign_svar', 'slot': slot, 'value': val})
@@ -1620,6 +1829,12 @@ def _parse_ext_run_action(
                     val = _parse_ext_expr(s['inner'][4], ctx_name=f'run_action[{idx}]', allowed_vars=allowed,
                                           pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
                     stmts_out.append({'kind': 'assign_bvar', 'slot': slot, 'value': val})
+                    continue
+                if allow_timers and cal == arm_fn_name and len(s['inner']) == 5:
+                    ti = _eval_const_int(s['inner'][3])
+                    delay = _parse_ext_expr(s['inner'][4], ctx_name=f'run_action[{idx}]:arm_tmr', allowed_vars=allowed,
+                                            pfx_prefix=pfx_prefix, bvar_fn=bvar_fn, raw_lines=raw_lines)
+                    stmts_out.append({'kind': 'arm_timer', 'timer': ti, 'delay': delay})
                     continue
                 raise TVFrontendError(f'run_action[{idx}]: unsupported call {cal!r}')
             if sk == 'CompoundStmt':
@@ -1640,11 +1855,12 @@ def _parse_ext_run_action(
                     elif bsk == 'CallExpr':
                         cal = _extract_callee_name(bs)
                         if re.fullmatch(rf'{re.escape(pfx_prefix)}etmpl_\d+', cal):
+                            lead_skip = (etmpl_meta or {}).get(cal, {}).get('lead_skip', 3)
                             args_parsed = [
                                 _parse_ext_expr(a, ctx_name=f'run_action[{idx}]:{cal}',
                                                 allowed_vars=blk_allowed, pfx_prefix=pfx_prefix,
                                                 bvar_fn=bvar_fn, raw_lines=raw_lines)
-                                for a in bs['inner'][4:]  # skip m, ev, ec
+                                for a in bs['inner'][1 + lead_skip:]
                             ]
                             blk_call = {'kind': 'call_etmpl', 'callee': cal, 'args': args_parsed}
                         elif re.fullmatch(rf'{re.escape(pfx_prefix)}push_msg_\d+', cal):

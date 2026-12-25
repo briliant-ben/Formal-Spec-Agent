@@ -39,6 +39,8 @@ structure CExtMachine where
   nowMs : Int
   svars : Nat → Int
   bvars : Nat → Bytes
+  active : Nat → Bool := fun _ => false
+  due : Nat → Int := fun _ => 0
 
 def setExtSVar (m : CExtMachine) (slot : Nat) (val : Int) : CExtMachine :=
   { m with svars := fun i => if i = slot then val else m.svars i }
@@ -46,8 +48,17 @@ def setExtSVar (m : CExtMachine) (slot : Nat) (val : Int) : CExtMachine :=
 def setExtBVar (m : CExtMachine) (slot : Nat) (bs : Bytes) : CExtMachine :=
   { m with bvars := fun i => if i = slot then bs else m.bvars i }
 
+def setExtActive (m : CExtMachine) (ti : Nat) (flag : Bool) : CExtMachine :=
+  { m with active := fun i => if i = ti then flag else m.active i }
+
+def setExtTimer (m : CExtMachine) (ti : Nat) (flag : Bool) (dueMs : Int) : CExtMachine :=
+  { m with
+    active := fun i => if i = ti then flag else m.active i,
+    due := fun i => if i = ti then dueMs else m.due i }
+
 def zeroCExtMachine : CExtMachine :=
-  { state := 0, nowMs := 0, svars := fun _ => 0, bvars := fun _ => [] }
+  { state := 0, nowMs := 0, svars := fun _ => 0, bvars := fun _ => [],
+    active := fun _ => false, due := fun _ => 0 }
 
 /-- Execution environment during one action / guard evaluation: event args + local temporaries. -/
 structure CExtEnv where
@@ -125,6 +136,8 @@ inductive CExtStmt where
   | letInt (id : Nat) (rhs : CExtIExpr)
   | letBytes (id : Nat) (rhs : CExtBExpr)
   | pushEmit (msgId : Nat) (fields : List CExtFieldExpr)
+  | armTimer (ti : Nat) (delay : CExtIExpr)
+  | cancelTimer (ti : Nat)
   deriving Repr
 
 structure CExtModule where
@@ -150,6 +163,13 @@ structure CExtModule where
   bktOff : List Nat
   bktLen : List Nat
   seBkt : List (List Int)
+  numTimers : Nat := 0
+  timerEvents : List Nat := []
+  timerNames : List String := []
+  dueGtStrict : Bool := true
+  tieBreakLt : Bool := true
+  maxTimerSteps : Nat := 4096
+  expiringCancelsActive : Bool := true
   deriving Repr
 
 /-- Guard memoization cache state (`valid` mask + cached `Int` values). -/
@@ -364,6 +384,12 @@ def evalExtStmts (cfg : CExtRuntimeCfg) (cm : CExtModule) (m : CExtMachine) (env
           evalExtStmts cfg cm m env emits e1 rest
         else
           evalExtStmts cfg cm m env (emits ++ [{ msgId := msgId, fields := fs }]) e1 rest
+  | .armTimer ti delay :: rest => do
+      let (vd, e1) ← evalExtI cfg cm.byteCap m env err delay
+      let (act', due', e2) := fsaArmTimerVal m.nowMs vd e1 (m.active ti) (m.due ti)
+      evalExtStmts cfg cm (setExtTimer m ti act' due') env emits e2 rest
+  | .cancelTimer ti :: rest =>
+      evalExtStmts cfg cm (setExtActive m ti false) env emits err rest
 
 def evalExtInvs (cfg : CExtRuntimeCfg) (byteCap : Nat) (m : CExtMachine) (env : CExtEnv)
     (err : Int) : List CExtIExpr → Option (Bool × Int)
@@ -588,5 +614,227 @@ def emitMatchesIR (ce : CEmit) (ie : TypedMachine.Message) : Prop :=
     match ce.fields[idx]?, ie.fields[idx]? with
     | some cv, some fv => fieldMatchesIR cv fv
     | _, _ => False
+
+/-! ### Timed extended EFSM semantics (`next_due_ms`, `fire` with expiring, `advance_one`, `advance`, `step_ws`, `tick_one_ws`) -/
+
+def evalExtPickNextTimer (cm : CExtModule) (c : CExtMachine) (useTieBreak : Bool) : Int :=
+  (List.range cm.numTimers).foldl (fun best i =>
+    if c.active i then
+      if best < 0 then
+        Int.ofNat i
+      else
+        let b := best.toNat
+        if c.due i < c.due b then
+          Int.ofNat i
+        else if useTieBreak && c.due i == c.due b then
+          let ni := cm.timerNames.getD i ""
+          let nb := cm.timerNames.getD b ""
+          let wins := if cm.tieBreakLt then (ni < nb) else (ni > nb)
+          if wins then Int.ofNat i else best
+        else
+          best
+    else
+      best) (-1)
+
+def evalExtNextDueMs (cm : CExtModule) (c : CExtMachine) : Int :=
+  let next := evalExtPickNextTimer cm c false
+  if next ≥ 0 then c.due next.toNat else -1
+
+def evalExtFireTimed (cfg : CExtRuntimeCfg) (cm : CExtModule) (m : CExtMachine) (env : CExtEnv)
+    (event expiring : Int) (err : Int) : Option (Bool × CExtMachine × List CEmit × Int × Int) :=
+  if m.state < cm.numStates ∧ event ≥ 0 ∧ event < Int.ofNat cm.numEvents then
+    let row := cm.seBkt.getD m.state []
+    let bid := row.getD event.toNat (-1)
+    if bid ≥ 0 then do
+      let off := cm.bktOff.getD bid.toNat 0
+      let len := cm.bktLen.getD bid.toNat 0
+      let rlist := (cm.bktRules.drop off).take len
+      let (matchIdx, count, e1) ← evalExtBucketAux cfg cm m env err rlist (-1) 0
+      if e1 != FSA_OK then
+        some (false, m, [], -1, e1)
+      else if cfg.checkConflicts then
+        if count != 1 then
+          some (false, m, [], -1, if count != 0 then FSA_ERR_CONFLICT else FSA_ERR_UNCOVERED)
+        else
+          let ri := matchIdx.toNat
+          let aidx := cm.ruleAidx.getD ri 0
+          let toSt := cm.ruleToState.getD ri 0
+          let m0 := if expiring ≥ 0 && cm.expiringCancelsActive then setExtActive m expiring.toNat false else m
+          let (okA, m', emits, e2) ← evalExtRunAction cfg cm m0 env e1 aidx toSt
+          some (okA, m', emits, matchIdx, e2)
+      else
+        if matchIdx < 0 then
+          some (false, m, [], -1, FSA_ERR_UNCOVERED)
+        else
+          let ri := matchIdx.toNat
+          let aidx := cm.ruleAidx.getD ri 0
+          let toSt := cm.ruleToState.getD ri 0
+          let m0 := if expiring ≥ 0 && cm.expiringCancelsActive then setExtActive m expiring.toNat false else m
+          let (okA, m', emits, e2) ← evalExtRunAction cfg cm m0 env e1 aidx toSt
+          some (okA, m', emits, matchIdx, e2)
+    else
+      some (false, m, [], -1, FSA_ERR_UNCOVERED)
+  else
+    some (false, m, [], -1, FSA_ERR_UNCOVERED)
+
+/-- Mirrors `<pfx>_advance_one`. Returns `(rc, c', emits, lastRule, err)`.
+    `rc = 1`: fired a timer; `rc = 0`: reached `atMs` with no due timer; `rc = -1`: error. -/
+def evalExtAdvanceOne (cfg : CExtRuntimeCfg) (cm : CExtModule) (c : CExtMachine)
+    (atMs : Int) : Option (Int × CExtMachine × List CEmit × Int × Int) :=
+  if atMs < c.nowMs then
+    some (-1, c, [], -1, FSA_ERR_NONMONOTONIC)
+  else
+    let next := evalExtPickNextTimer cm c true
+    let notDue := if cm.dueGtStrict then c.due next.toNat > atMs else c.due next.toNat ≥ atMs
+    if next < 0 || notDue then
+      some (0, { c with nowMs := atMs }, [], -1, FSA_OK)
+    else do
+      let c1 := { c with nowMs := c.due next.toNat }
+      let evId := Int.ofNat (cm.timerEvents.getD next.toNat 0)
+      let (okF, c2, emits, lastRule, errF) ← evalExtFireTimed cfg cm c1 emptyEnv evId next FSA_OK
+      if okF then
+        some (1, c2, emits, lastRule, FSA_OK)
+      else
+        some (-1, c2, emits, lastRule, if errF != FSA_OK then errF else FSA_ERR_INVALID_ARG)
+
+/-- Mirrors `<pfx>_advance` bounded by `fuel` steps (matching `steps >= maxTimerSteps`). -/
+def evalExtAdvanceAux (cfg : CExtRuntimeCfg) (cm : CExtModule) (c : CExtMachine)
+    (atMs : Int) (emitsAcc : List CEmit) : Nat → Option (Bool × CExtMachine × List CEmit × Int)
+  | 0 =>
+      let nd := evalExtNextDueMs cm c
+      if nd ≥ 0 && nd ≤ atMs then
+        some (false, c, emitsAcc, FSA_ERR_TIMER_STEPS)
+      else
+        match evalExtAdvanceOne cfg cm c atMs with
+        | none => none
+        | some (rc, c', ems, _, err) =>
+            if rc < 0 then some (false, c', emitsAcc ++ ems, err)
+            else if rc == 0 then some (true, c', emitsAcc ++ ems, FSA_OK)
+            else some (false, c', emitsAcc ++ ems, FSA_ERR_TIMER_STEPS)
+  | fuel + 1 =>
+      match evalExtAdvanceOne cfg cm c atMs with
+      | none => none
+      | some (rc, c', ems, _, err) =>
+          if rc < 0 then some (false, c', emitsAcc ++ ems, err)
+          else if rc == 0 then some (true, c', emitsAcc ++ ems, FSA_OK)
+          else evalExtAdvanceAux cfg cm c' atMs (emitsAcc ++ ems) fuel
+
+def evalExtAdvance (cfg : CExtRuntimeCfg) (cm : CExtModule) (c : CExtMachine)
+    (atMs : Int) : Option (Bool × CExtMachine × List CEmit × Int) :=
+  evalExtAdvanceAux cfg cm c atMs [] cm.maxTimerSteps
+
+/-- Mirrors `<pfx>_step_ws` for timed extended modules.
+    Returns `(rc, c', emits, lastRule)`. -/
+def evalExtStepWsTimed (cfg : CExtRuntimeCfg) (cm : CExtModule) (c : CExtMachine)
+    (nowMs event : Int) (args : List CExtVal) : Option (Int × CExtMachine × List CEmit × Int) :=
+  let nerr := fsaNormExtEventArgs cm event args
+  if nerr != FSA_OK then
+    some (-nerr, c, [], -1)
+  else do
+    let (advOk, c1, advEmits, advErr) ← evalExtAdvance cfg cm c nowMs
+    if !advOk then
+      let cOut := if cfg.atomicRollback then c else c1
+      some (if advErr != FSA_OK then -advErr else -FSA_ERR_INVALID_ARG, cOut, advEmits, -1)
+    else if event ≥ 0 then do
+      let env := argsToEnv args
+      let (okF, c2, evEmits, lastRule, errF) ← evalExtFireTimed cfg cm c1 env event (-1) FSA_OK
+      if okF then
+        some (FSA_OK, c2, advEmits ++ evEmits, lastRule)
+      else
+        let cOut := if cfg.atomicRollback then c else c2
+        some (if errF != FSA_OK then -errF else -FSA_ERR_INVALID_ARG, cOut, advEmits ++ evEmits, lastRule)
+    else if cfg.checkInvariants then do
+      let (okI, errI) ← evalExtInvs cfg cm.byteCap c1 emptyEnv FSA_OK cm.invariants
+      if okI then
+        some (FSA_OK, c1, advEmits, -1)
+      else
+        let cOut := if cfg.atomicRollback then c else c1
+        some (if errI != FSA_OK then -errI else -FSA_ERR_INVALID_ARG, cOut, advEmits, -1)
+    else
+      some (FSA_OK, c1, advEmits, -1)
+
+/-- Mirrors `<pfx>_tick_one_ws` for timed extended modules.
+    Returns `(rc, c', emits, lastRule)`. -/
+def evalExtTickOneWsTimed (cfg : CExtRuntimeCfg) (cm : CExtModule) (c : CExtMachine)
+    (upToMs : Int) : Option (Int × CExtMachine × List CEmit × Int) := do
+  let (rc, c', ems, lastRule, err) ← evalExtAdvanceOne cfg cm c upToMs
+  if rc < 0 then
+    let cOut := if cfg.atomicRollback then c else c'
+    some (if err != FSA_OK then -err else -FSA_ERR_INVALID_ARG, cOut, ems, lastRule)
+  else
+    some (rc, c', ems, lastRule)
+
+/-- Timed state refinement relation covering state enum, clock, bounded scalar slots,
+    bounded byte slots, and active timer table bijection. -/
+def ExtTimedStateRel (numSVars numBVars numTimers : Nat) (bvarCaps : List Nat)
+    (c : CExtMachine) (s : Snapshot) : Prop :=
+  c.state = s.state ∧
+  c.nowMs = s.now ∧
+  inI64 c.nowMs ∧
+  (∀ i, i < numSVars → c.svars i = s.values.integers i ∧ inI64 (c.svars i)) ∧
+  (∀ i, i < numBVars → c.bvars i = s.values.buffers i ∧ (c.bvars i).length ≤ bvarCaps.getD i 0) ∧
+  (s.timers.map TimerEntry.timer).Nodup ∧
+  (∀ te ∈ s.timers, te.timer < numTimers ∧ c.active te.timer = true ∧ c.due te.timer = te.due ∧ inI64 (c.due te.timer)) ∧
+  (∀ i, i < numTimers → c.active i = true → ∃ te ∈ s.timers, te.timer = i ∧ te.due = c.due i ∧ inI64 (c.due i))
+
+theorem evalExtStepWsTimed_rollback_on_adv_err (cfg : CExtRuntimeCfg) (cm : CExtModule)
+    (c c' : CExtMachine) (nowMs event rc lastRule : Int) (args : List CExtVal) (emits : List CEmit)
+    (har : cfg.atomicRollback = true)
+    (hneg : rc < 0)
+    (hrun : evalExtStepWsTimed cfg cm c nowMs event args = some (rc, c', emits, lastRule)) :
+    c' = c := by
+  unfold evalExtStepWsTimed at hrun
+  by_cases hnerr : (fsaNormExtEventArgs cm event args != FSA_OK) = true
+  · simp only [hnerr, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hrun
+    exact hrun.2.1.symm
+  · simp only [hnerr, Bool.false_eq_true, ↓reduceIte, bind, Option.bind] at hrun
+    cases hadv : evalExtAdvance cfg cm c nowMs with
+    | none => simp [hadv] at hrun
+    | some ares =>
+        rcases ares with ⟨advOk, c1, advEmits, advErr⟩
+        simp only [hadv] at hrun
+        cases advOk with
+        | false =>
+            simp only [Bool.not_false, ↓reduceIte, har, Option.some.injEq, Prod.mk.injEq] at hrun
+            exact hrun.2.1.symm
+        | true =>
+            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hrun
+            by_cases hev : event ≥ 0
+            · simp only [hev, ↓reduceIte] at hrun
+              cases hf : evalExtFireTimed cfg cm c1 (argsToEnv args) event (-1) FSA_OK with
+              | none => simp [hf] at hrun
+              | some fres =>
+                  rcases fres with ⟨okF, c2, evEmits, lr, errF⟩
+                  simp only [hf] at hrun
+                  cases okF with
+                  | true =>
+                      simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hrun
+                      have : rc = FSA_OK := hrun.1.symm
+                      unfold FSA_OK at this
+                      omega
+                  | false =>
+                      simp only [Bool.false_eq_true, ↓reduceIte, har, Option.some.injEq, Prod.mk.injEq] at hrun
+                      exact hrun.2.1.symm
+            · simp only [hev, ↓reduceIte] at hrun
+              by_cases hci : cfg.checkInvariants = true
+              · simp only [hci, ↓reduceIte] at hrun
+                cases hi : evalExtInvs cfg cm.byteCap c1 emptyEnv FSA_OK cm.invariants with
+                | none => simp [hi] at hrun
+                | some ires =>
+                    rcases ires with ⟨okI, errI⟩
+                    simp only [hi] at hrun
+                    cases okI with
+                    | true =>
+                        simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hrun
+                        have : rc = FSA_OK := hrun.1.symm
+                        unfold FSA_OK at this
+                        omega
+                    | false =>
+                        simp only [Bool.false_eq_true, ↓reduceIte, har, Option.some.injEq, Prod.mk.injEq] at hrun
+                        exact hrun.2.1.symm
+              · simp only [hci, Bool.false_eq_true, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hrun
+                have : rc = FSA_OK := hrun.1.symm
+                unfold FSA_OK at this
+                omega
 
 end FormalSpecAgent.TVExtCore
