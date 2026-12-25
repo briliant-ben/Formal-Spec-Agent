@@ -45,6 +45,9 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == 'tv-check':
         from .tv_check import main as tv_check
         return tv_check(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == 'tv-system-check':
+        from .tv_system_check import main as tv_system_check
+        return tv_system_check(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == 'bounds-cert':
         from .lean_bounds_cert import main as bounds_cert
         return bounds_cert(sys.argv[2:])
