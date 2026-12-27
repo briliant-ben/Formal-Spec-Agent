@@ -257,6 +257,45 @@ class TestTVM3Seq32(unittest.TestCase):
                 self.assertEqual(item['evidence_class'], 'contract_dependent')
                 self.assertTrue((out / f'harness_{item["primitive"]}.c').is_file())
 
+    def test_tv_runtime_cbmc_live_run(self) -> None:
+        clang = shutil.which('clang') or shutil.which('cc')
+        cbmc = shutil.which('cbmc')
+        if not clang or not cbmc:
+            self.skipTest('clang/cc and cbmc required for live tv-runtime-cbmc test')
+        rt_src = Path(codegen_lib.__file__).resolve().parent / 'codegen_lib_runtime.h'
+        with tempfile.TemporaryDirectory(prefix='fsa-tv-cbmc-live-') as td:
+            out = Path(td) / 'cbmc_out'
+            proc = subprocess.run(
+                [
+                    sys.executable, '-m', 'formal_spec_agent', 'tv-runtime-cbmc',
+                    '--runtime-header', str(rt_src),
+                    '--out', str(out),
+                    '--clang', clang,
+                    '--cbmc', cbmc,
+                    '--run',
+                    '--unwind', '34',
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f'stdout={proc.stdout}\nstderr={proc.stderr}')
+            summary = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertTrue(summary['syntax_ok'])
+            self.assertTrue(summary['cbmc_available'])
+            self.assertEqual(summary['primitives_total'], 18)
+            self.assertEqual(summary['primitives_cbmc_proved'], 18)
+            rep = json.loads((out / 'cbmc-report.json').read_text(encoding='utf-8'))
+            self.assertTrue(rep['unwinding_assertions'])
+            self.assertEqual(rep['primitives_contract_dependent'], 0)
+            self.assertEqual(rep['primitives_external_tool_proved'], 9)
+            self.assertEqual(rep['primitives_bounded'], 9)
+            self.assertEqual(rep['evidence_class'], 'bounded')
+            self.assertTrue(rep['cbmc_version'])
+            for item in rep['results']:
+                self.assertEqual(item['cbmc_status'], 'pass', msg=str(item))
+                self.assertIn(item['evidence_class'], ('external_tool_proved', 'bounded'))
+
 
 if __name__ == '__main__':
     unittest.main()

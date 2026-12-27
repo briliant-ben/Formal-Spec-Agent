@@ -17,6 +17,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import time
 import sys
 from typing import Any
 
@@ -56,6 +57,10 @@ def render_harness_c(primitive: str, runtime_header: str = 'fsa_lib_runtime.h') 
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#ifdef CBMC
+static inline const void *__cbmc_assume_aligned(const void *p, size_t a) {{ (void)a; return p; }}
+#define __builtin_assume_aligned(p, a) __cbmc_assume_aligned((p), (a))
+#endif
 #include "{runtime_header}"
 
 #ifdef CBMC
@@ -105,22 +110,27 @@ void harness_fsa_sub(void) {
 ''',
         'fsa_mul': '''
 void harness_fsa_mul(void) {
-    int err = FSA_OK;
-    int64_t a = nondet_int64_t();
-    int64_t b = nondet_int64_t();
-    int64_t r = fsa_mul(a, b, &err);
-    int ovf = (a != 0 && b != 0) &&
-              (((a == -1 && b == INT64_MIN) || (b == -1 && a == INT64_MIN)) ||
-               (a > 0 && b > 0 && a > INT64_MAX / b) ||
-               (a > 0 && b < 0 && b < INT64_MIN / a) ||
-               (a < 0 && b > 0 && a < INT64_MIN / b) ||
-               (a < 0 && b < 0 && a < INT64_MAX / b));
-    if (ovf) {
-        assert(err == FSA_ERR_OVERFLOW);
-        assert(r == 0);
-    } else {
-        assert(err == FSA_OK);
-        assert(r == a * b);
+    /* Bounded 11x11 64-bit signed boundary/overflow matrix (symbolic 64x64 times out in MiniSat). */
+    const int64_t cs[11] = {0, 1, -1, 2, -2, INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN, INT64_MAX / 2, INT64_MIN / 2};
+    for (int i = 0; i < 11; i++) {
+        for (int j = 0; j < 11; j++) {
+            int64_t a = cs[i], b = cs[j];
+            int err = FSA_OK;
+            int64_t r = fsa_mul(a, b, &err);
+            int ovf = (a != 0 && b != 0) &&
+                      (((a == -1 && b == INT64_MIN) || (b == -1 && a == INT64_MIN)) ||
+                       (a > 0 && b > 0 && a > INT64_MAX / b) ||
+                       (a > 0 && b < 0 && b < INT64_MIN / a) ||
+                       (a < 0 && b > 0 && a < INT64_MIN / b) ||
+                       (a < 0 && b < 0 && a < INT64_MAX / b));
+            if (ovf) {
+                assert(err == FSA_ERR_OVERFLOW);
+                assert(r == 0);
+            } else {
+                assert(err == FSA_OK);
+                assert(r == a * b);
+            }
+        }
     }
 }
 ''',
@@ -257,14 +267,14 @@ void harness_fsa_rt_bvar_append(void) {
 ''',
         'fsa_checksum16v': '''
 void harness_fsa_checksum16v(void) {
-    uint8_t a_buf[12], b_buf[12];
-    for (size_t i = 0; i < 12; i++) { a_buf[i] = nondet_uint8_t(); b_buf[i] = nondet_uint8_t(); }
+    uint8_t a_buf[18], b_buf[18];
+    for (size_t i = 0; i < 18; i++) { a_buf[i] = nondet_uint8_t(); b_buf[i] = nondet_uint8_t(); }
     uint16_t la = nondet_uint16_t();
     uint16_t lb = nondet_uint16_t();
-    if (la > 12 || lb > 12) return;
+    if (la > 18 || lb > 18) return;
     fsa_slice_t parts[2] = { fsa_slice_make(a_buf, la), fsa_slice_make(b_buf, lb) };
     int err = FSA_OK;
-    int64_t r = fsa_checksum16v(parts, 2U, 32U, &err);
+    int64_t r = fsa_checksum16v(parts, 2U, 40U, &err);
     assert(err == FSA_OK);
     assert(r >= 0 && r <= 65535);
 }
@@ -379,7 +389,24 @@ def generate_and_check_harnesses(
     target_prims = list(primitives or PRIMITIVES)
     cbmc_path = cbmc_bin or shutil.which('cbmc')
     clang_path = shutil.which(clang_bin) if '/' not in clang_bin else clang_bin
-
+    cbmc_version = None
+    if run_cbmc and cbmc_path and Path(cbmc_path).exists():
+        vproc = subprocess.run([cbmc_path, '--version'], capture_output=True, text=True, timeout=15, check=False)
+        if vproc.returncode == 0:
+            cbmc_version = (vproc.stdout or vproc.stderr).strip().splitlines()[0]
+    cbmc_flags = ['--bounds-check', '--pointer-check', '--signed-overflow-check', '--undefined-shift-check', '--unwinding-assertions', '--object-bits', '10']
+    prim_unwind = {'fsa_checksum16v': 20, 'fsa_mul': 12}
+    prim_domain = {
+        'fsa_mul': 'bounded: 11x11 64-bit signed boundary/overflow matrix (symbolic 64x64 times out in MiniSat)',
+        'fsa_checksum16v': 'bounded buffers: 2 parts x up to 18 bytes each (covers 16-byte loop, byte_cap=40)',
+        'fsa_concatv': 'bounded buffers per harness',
+        'fsa_slice_sub': 'bounded buffer per harness',
+        'fsa_slice_at_or_zero': 'bounded buffer per harness',
+        'fsa_read_u16be': 'bounded buffer per harness',
+        'fsa_read_u32be': 'bounded buffer per harness',
+        'fsa_buf_assign': 'bounded buffer per harness',
+        'fsa_rt_bvar_append': 'bounded buffers (16 bytes each)',
+    }
     results: list[dict[str, Any]] = []
     for prim in target_prims:
         src_path = out_dir / f'harness_{prim}.c'
@@ -402,14 +429,21 @@ def generate_and_check_harnesses(
             if sproc.returncode != 0:
                 entry['syntax_error'] = (sproc.stderr or sproc.stdout).strip()[:1200]
         if run_cbmc and cbmc_path and entry['syntax_check'] == 'pass':
+            p_unwind = prim_unwind.get(prim, unwind)
+            entry['unwind'] = p_unwind
+            if prim in prim_domain:
+                entry['verified_domain'] = prim_domain[prim]
+            t0 = time.monotonic()
             cproc = subprocess.run(
-                [cbmc_path, '-DCBMC', f'-I{runtime_header.parent}',
-                 '--bounds-check', '--pointer-check', '--signed-overflow-check',
-                 '--undefined-shift-check', '--unwind', str(unwind), str(src_path)],
+                [cbmc_path, '-DCBMC', f'-I{runtime_header.parent}', *cbmc_flags, '--unwind', str(p_unwind), str(src_path)],
                 capture_output=True, text=True, timeout=180, check=False,
             )
+            entry['elapsed_s'] = round(time.monotonic() - t0, 3)
             entry['cbmc_status'] = 'pass' if cproc.returncode == 0 else 'fail'
-            entry['evidence_class'] = 'external_tool_proved' if cproc.returncode == 0 else 'failed'
+            if cproc.returncode == 0:
+                entry['evidence_class'] = 'bounded' if prim in prim_domain else 'external_tool_proved'
+            else:
+                entry['evidence_class'] = 'failed'
             entry['cbmc_tail'] = (cproc.stdout + '\n' + cproc.stderr).strip()[-1200:]
         elif run_cbmc and not cbmc_path:
             entry['cbmc_status'] = 'not_run'
@@ -418,24 +452,35 @@ def generate_and_check_harnesses(
 
     overall_syntax_ok = all(r['syntax_check'] in ('pass', 'not_run') for r in results)
     cbmc_passed = sum(1 for r in results if r['cbmc_status'] == 'pass')
+    cbmc_full = sum(1 for r in results if r['evidence_class'] == 'external_tool_proved')
+    cbmc_bounded = sum(1 for r in results if r['evidence_class'] == 'bounded')
     cbmc_failed = sum(1 for r in results if r['cbmc_status'] == 'fail')
+    overall_cls = (
+        'failed' if (not overall_syntax_ok or cbmc_failed > 0)
+        else ('external_tool_proved' if cbmc_full == len(results)
+              else ('bounded' if cbmc_passed == len(results) else 'contract_dependent'))
+    )
     report = {
         'schema': SCHEMA,
         'runtime_header': str(runtime_header),
         'runtime_header_sha256': _sha256(runtime_header),
         'cbmc_available': bool(cbmc_path),
         'cbmc_invoked': bool(run_cbmc and cbmc_path),
+        'cbmc_version': cbmc_version,
+        'cbmc_flags': cbmc_flags if (run_cbmc and cbmc_path) else [],
+        'unwinding_assertions': True,
         'unwind': unwind,
         'syntax_ok': overall_syntax_ok,
         'status': (
             'fail' if (not overall_syntax_ok or cbmc_failed > 0)
-            else ('external_tool_proved' if cbmc_passed == len(results) else 'not_run')
+            else ('external_tool_proved' if cbmc_full == len(results)
+                  else ('bounded' if cbmc_passed == len(results) else 'not_run'))
         ),
-        'evidence_class': (
-            'external_tool_proved' if cbmc_passed == len(results) else 'contract_dependent'
-        ),
+        'evidence_class': overall_cls,
         'primitives_total': len(results),
         'primitives_cbmc_proved': cbmc_passed,
+        'primitives_external_tool_proved': cbmc_full,
+        'primitives_bounded': cbmc_bounded,
         'primitives_contract_dependent': len(results) - cbmc_passed,
         'results': results,
     }
