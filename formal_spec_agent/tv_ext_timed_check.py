@@ -391,7 +391,11 @@ def _render_timed_lean_proof_file(
     ref_parsed = parsed_by_mode[ref_mode]
     pb = ref_parsed['parsed_bodies']
     tb = ref_parsed['tables']
-    ti_info = pb['timer_info']
+    ti_info = pb['timer_info'] or {
+        'num_timers': 0, 'timer_events': [], 'timer_names': [],
+        'due_gt_strict': True, 'tie_break_lt': True, 'max_timer_steps': 0,
+        'expiring_cancels_active': True,
+    }
     pfx_u = ref_parsed['module_prefix'].upper()
     byte_cap = _macro_int(ref_parsed['build_config']['macros'], f'{pfx_u}_BYTE_CAP', 6600)
     bvar_caps: list[int] = pb['bvar_caps']
@@ -981,6 +985,21 @@ def _render_timed_lean_proof_file(
         '    evalExtI cfg cap m env FSA_OK (.seqDist a b) = some (ValueOps.seqDistance va vb, FSA_OK) := by',
         '  unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb]',
         '  dsimp only [Option.bind, Bind.bind]; simp only [Int.ofNat_eq_natCast]; rw [fsaSeqDist_eq va vb]',
+        '',
+        'private theorem fsaTruncU_seq32 (x : ValueOps.Seq32) : fsaTruncU 4294967296 (x.val : Int) = (x.val : Int) := by',
+        '  unfold fsaTruncU; simp only [show ¬(4294967296 = 0) by decide, ↓reduceIte, Int.ofNat_eq_natCast]',
+        '  exact Int.emod_eq_of_lt (Int.natCast_nonneg _) (Int.ofNat_lt.mpr x.isLt)',
+        '',
+        'private theorem seqDistance_ge_i64 (a b : ValueOps.Seq32) : -9223372036854775808 ≤ ValueOps.seqDistance a b := by',
+        '  unfold ValueOps.seqDistance',
+        '  have h0 := Int.emod_nonneg ((b.val : Int) - (a.val : Int)) (by decide : (4294967296 : Int) ≠ 0); omega',
+        'private theorem seqDistance_le_i64 (a b : ValueOps.Seq32) : ValueOps.seqDistance a b ≤ 9223372036854775807 := by',
+        '  unfold ValueOps.seqDistance',
+        '  have h1 := Int.emod_lt_of_pos ((b.val : Int) - (a.val : Int)) (by decide : (0 : Int) < 4294967296); omega',
+        'private theorem seqAdd_lt_mod (a : ValueOps.Seq32) (d : Int) : Int.ofNat (ValueOps.seqAdd a d).val < 4294967296 :=',
+        '  Int.ofNat_lt.mpr (ValueOps.seqAdd a d).isLt',
+        'private theorem seqAdd_nonneg (a : ValueOps.Seq32) (d : Int) : 0 ≤ Int.ofNat (ValueOps.seqAdd a d).val :=',
+        '  Int.natCast_nonneg _',
         '',
         'private theorem evalExtB_rtSlice_eq {cfg : CExtRuntimeCfg} {cap : Nat} {m : CExtMachine} {env : CExtEnv}',
         '    {a : CExtBExpr} {off cnt : CExtIExpr} {ba : Bytes} {vo vc : Int}',
@@ -1770,6 +1789,16 @@ def _render_timed_lean_proof_file(
         '  evalExtI cfg byteCap m env FSA_OK e = some (v, FSA_OK) ∨',
         '  ∃ v\', evalExtI cfg byteCap m env FSA_OK e = some (v\', FSA_ERR_OVERFLOW)',
         '',
+        'private def evalBOkOrOv (cfg : CExtRuntimeCfg) (byteCap : Nat) (m : CExtMachine) (env : CExtEnv)',
+        '    (e : CExtBExpr) (v : Bytes) : Prop :=',
+        '  evalExtB cfg byteCap m env FSA_OK e = some (v, FSA_OK) ∨',
+        '  ∃ v\', evalExtB cfg byteCap m env FSA_OK e = some (v\', FSA_ERR_OVERFLOW)',
+        '',
+        'private def evalBListOkOrOv (cfg : CExtRuntimeCfg) (byteCap : Nat) (m : CExtMachine) (env : CExtEnv)',
+        '    (ps : List CExtBExpr) (vs : List Bytes) : Prop :=',
+        '  evalExtBList cfg byteCap m env FSA_OK ps = some (vs, FSA_OK) ∨',
+        '  ∃ vs\', evalExtBList cfg byteCap m env FSA_OK ps = some (vs\', FSA_ERR_OVERFLOW)',
+        '',
         'private def evalPOkOrOv (cfg : CExtRuntimeCfg) (byteCap : Nat) (m : CExtMachine) (env : CExtEnv)',
         '    (e : CExtIExpr) (p : Bool) : Prop :=',
         '  evalExtI cfg byteCap m env FSA_OK e = some (if p then 1 else 0, FSA_OK) ∨',
@@ -1900,6 +1929,347 @@ def _render_timed_lean_proof_file(
         '    · right; exact ⟨if va > vb\' then 1 else 0, by unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb]; try rfl⟩',
         '  · rcases hbe FSA_ERR_OVERFLOW (by decide) with ⟨vb\', hb\'⟩',
         '    right; exact ⟨if va\' > vb\' then 1 else 0, by unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb\']; try rfl⟩',
+        '',
+        'private theorem evalBOkOrOv_of_ok {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {e : CExtBExpr} {v : Bytes} (h : evalExtB cfg byteCap m env FSA_OK e = some (v, FSA_OK)) :',
+        '    evalBOkOrOv cfg byteCap m env e v := Or.inl h',
+        '',
+        'private theorem evalBOkOrOv_rtSlice {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {b : CExtBExpr} {off cnt : CExtIExpr} {vb : Bytes} {vo vc : Int}',
+        '    (hb : evalBOkOrOv cfg byteCap m env b vb) (hcap : vb.length ≤ byteCap)',
+        '    (ho : evalIOkOrOv cfg byteCap m env off vo) (hc : evalIOkOrOv cfg byteCap m env cnt vc)',
+        '    (hoe : ∀ err, err ≠ FSA_OK → ∃ x, evalExtI cfg byteCap m env err off = some (x, err))',
+        '    (hce : ∀ err, err ≠ FSA_OK → ∃ x, evalExtI cfg byteCap m env err cnt = some (x, err)) :',
+        '    evalBOkOrOv cfg byteCap m env (.rtSlice b off cnt) (byteSlice vb vo vc) := by',
+        '  have hne : FSA_ERR_OVERFLOW ≠ FSA_OK := by decide',
+        '  have hs_err : ∀ bb oo cc, (fsaSliceSub byteCap bb oo cc FSA_ERR_OVERFLOW).2 = FSA_ERR_OVERFLOW := by',
+        '    intro bb oo cc; unfold fsaSliceSub; split <;> (first | simp [hne] | rfl | (split <;> (first | rfl | simp [hne])))',
+        '  rcases hb with hb | ⟨vb\', hb⟩',
+        '  · rcases ho with ho | ⟨vo\', ho⟩',
+        '    · rcases hc with hc | ⟨vc\', hc⟩',
+        '      · exact Or.inl (by unfold evalExtB; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [ho]; dsimp only [Option.bind, Bind.bind]; rw [hc]; dsimp only [Option.bind, Bind.bind]; rw [fsaSliceSub_eq_byteSlice byteCap vb vo vc hcap])',
+        '      · refine Or.inr ⟨(fsaSliceSub byteCap vb vo vc\' FSA_ERR_OVERFLOW).1, ?_⟩',
+        '        unfold evalExtB; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [ho]; dsimp only [Option.bind, Bind.bind]; rw [hc]; dsimp only [Option.bind, Bind.bind]',
+        '        exact congrArg (fun e => some ((fsaSliceSub byteCap vb vo vc\' FSA_ERR_OVERFLOW).1, e)) (hs_err vb vo vc\')',
+        '    · rcases hce FSA_ERR_OVERFLOW hne with ⟨vc\', hc\'⟩',
+        '      refine Or.inr ⟨(fsaSliceSub byteCap vb vo\' vc\' FSA_ERR_OVERFLOW).1, ?_⟩',
+        '      unfold evalExtB; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [ho]; dsimp only [Option.bind, Bind.bind]; rw [hc\']; dsimp only [Option.bind, Bind.bind]',
+        '      exact congrArg (fun e => some ((fsaSliceSub byteCap vb vo\' vc\' FSA_ERR_OVERFLOW).1, e)) (hs_err vb vo\' vc\')',
+        '  · rcases hoe FSA_ERR_OVERFLOW hne with ⟨vo\', ho\'⟩',
+        '    rcases hce FSA_ERR_OVERFLOW hne with ⟨vc\', hc\'⟩',
+        '    refine Or.inr ⟨(fsaSliceSub byteCap vb\' vo\' vc\' FSA_ERR_OVERFLOW).1, ?_⟩',
+        '    unfold evalExtB; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [ho\']; dsimp only [Option.bind, Bind.bind]; rw [hc\']; dsimp only [Option.bind, Bind.bind]',
+        '    exact congrArg (fun e => some ((fsaSliceSub byteCap vb\' vo\' vc\' FSA_ERR_OVERFLOW).1, e)) (hs_err vb\' vo\' vc\')',
+        '',
+        'private theorem evalBOkOrOv_pack16 {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {a : CExtIExpr} {va : Int} (ha : evalIOkOrOv cfg byteCap m env a va) :',
+        '    evalBOkOrOv cfg byteCap m env (.pack16 a) (ValueOps.pack16 va) := by',
+        '  rcases ha with ha | ⟨va\', ha⟩',
+        '  · exact Or.inl (by unfold evalExtB; rw [ha]; simp [fsaPack16_eq_pack16_all va])',
+        '  · exact Or.inr ⟨fsaPack16 va\', by unfold evalExtB; rw [ha]; rfl⟩',
+        '',
+        'private theorem evalBOkOrOv_pack8 {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {a : CExtIExpr} {va : Int} (ha : evalIOkOrOv cfg byteCap m env a va) :',
+        '    evalBOkOrOv cfg byteCap m env (.pack8 a) (ValueOps.pack8 va) := by',
+        '  rcases ha with ha | ⟨va\', ha⟩',
+        '  · exact Or.inl (by unfold evalExtB; rw [ha]; simp [fsaPack8_eq_pack8_all va])',
+        '  · exact Or.inr ⟨fsaPack8 va\', by unfold evalExtB; rw [ha]; rfl⟩',
+        '',
+        'private theorem evalBOkOrOv_pack32 {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {a : CExtIExpr} {va : Int} (ha : evalIOkOrOv cfg byteCap m env a va) :',
+        '    evalBOkOrOv cfg byteCap m env (.pack32 a) (ValueOps.pack32 va) := by',
+        '  rcases ha with ha | ⟨va\', ha⟩',
+        '  · exact Or.inl (by unfold evalExtB; rw [ha]; simp [fsaPack32_eq_pack32_all va])',
+        '  · exact Or.inr ⟨fsaPack32 va\', by unfold evalExtB; rw [ha]; rfl⟩',
+        '',
+        'private theorem evalBListOkOrOv_nil {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv} :',
+        '    evalBListOkOrOv cfg byteCap m env [] [] := Or.inl rfl',
+        '',
+        'private theorem evalBListOkOrOv_cons {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {b : CExtBExpr} {rest : List CExtBExpr} {vb : Bytes} {vs : List Bytes}',
+        '    (hb : evalBOkOrOv cfg byteCap m env b vb)',
+        '    (hr : evalBListOkOrOv cfg byteCap m env rest vs)',
+        '    (hre : ∀ err, err ≠ FSA_OK → ∃ x, evalExtBList cfg byteCap m env err rest = some (x, err)) :',
+        '    evalBListOkOrOv cfg byteCap m env (b :: rest) (vb :: vs) := by',
+        '  have hne : FSA_ERR_OVERFLOW ≠ FSA_OK := by decide',
+        '  rcases hb with hb | ⟨vb\', hb⟩',
+        '  · rcases hr with hr | ⟨vs\', hr⟩',
+        '    · exact Or.inl (by unfold evalExtBList; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [hr])',
+        '    · exact Or.inr ⟨vb :: vs\', by unfold evalExtBList; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [hr]⟩',
+        '  · rcases hre FSA_ERR_OVERFLOW hne with ⟨vs\', hr\'⟩',
+        '    exact Or.inr ⟨vb\' :: vs\', by unfold evalExtBList; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [hr\']⟩',
+        '',
+        'private theorem fsaAtOrZero_any_bd {cap : Nat} {vb : Bytes} {vo err : Int} :',
+        '    (0 : Int) ≤ (fsaAtOrZero cap vb vo err).1 ∧ (fsaAtOrZero cap vb vo err).1 ≤ 255 := by',
+        '  unfold fsaAtOrZero; split',
+        '  · simp',
+        '  · split',
+        '    · simp',
+        '    · cases hvb : vb[vo.toNat]? with',
+        '      | none => simp',
+        '      | some b => exact ⟨Int.natCast_nonneg b.val, Int.ofNat_le.mpr (Nat.le_of_lt_succ b.isLt)⟩',
+        'private theorem evalExtI_rtAt_ov_bd {cfg : CExtRuntimeCfg} {cap : Nat} {m : CExtMachine} {env : CExtEnv} {b : CExtBExpr} {off : CExtIExpr} {v err : Int}',
+        '    (h : evalExtI cfg cap m env FSA_OK (.rtAt b off) = some (v, err)) : 0 ≤ v ∧ v ≤ 255 := by',
+        '  unfold evalExtI at h',
+        '  cases hb : evalExtB cfg cap m env FSA_OK b with',
+        '  | none => simp [hb] at h',
+        '  | some p =>',
+        '    cases ho : evalExtI cfg cap m env p.2 off with',
+        '    | none => simp [hb, ho] at h',
+        '    | some q =>',
+        '      simp [hb, ho] at h',
+        '      have hfst : v = (fsaAtOrZero cap p.1 q.1 q.2).1 := (congrArg Prod.fst h).symm',
+        '      rw [hfst]; exact fsaAtOrZero_any_bd',
+        'private theorem evalExtI_truncU_ov_bd {cfg : CExtRuntimeCfg} {cap : Nat} {m : CExtMachine} {env : CExtEnv} {mod : Nat} {a : CExtIExpr} {v err : Int}',
+        '    (hm : mod > 0) (h : evalExtI cfg cap m env FSA_OK (.truncU mod a) = some (v, err)) : 0 ≤ v ∧ v ≤ Int.ofNat mod - 1 := by',
+        '  unfold evalExtI at h',
+        '  cases ha : evalExtI cfg cap m env FSA_OK a with',
+        '  | none => simp [ha] at h',
+        '  | some p =>',
+        '    simp [ha] at h; rw [← h.1]; unfold fsaTruncU',
+        '    have hne : mod ≠ 0 := Nat.ne_of_gt hm',
+        '    simp only [hne, ↓reduceIte]',
+        '    have hp : (0 : Int) < Int.ofNat mod := Int.ofNat_lt.mpr hm',
+        '    have hnz : Int.ofNat mod ≠ 0 := by intro h0; rw [h0] at hp; exact Int.lt_irrefl 0 hp',
+        '    exact ⟨Int.emod_nonneg p.1 hnz, by have := Int.emod_lt_of_pos p.1 hp; omega⟩',
+        'private theorem evalExtI_shrE_ov_bd {cfg : CExtRuntimeCfg} {cap : Nat} {m : CExtMachine} {env : CExtEnv} {a : CExtIExpr} {sh : Nat} {ub v err : Int}',
+        '    (hinner : ∀ w, evalExtI cfg cap m env FSA_OK a = some (w, err) → 0 ≤ w ∧ w ≤ ub)',
+        '    (h : evalExtI cfg cap m env FSA_OK (.shr a sh) = some (v, err)) : 0 ≤ v ∧ v ≤ ub / Int.ofNat (2 ^ sh) := by',
+        '  unfold evalExtI at h',
+        '  cases ha : evalExtI cfg cap m env FSA_OK a with',
+        '  | none => simp [ha] at h',
+        '  | some p =>',
+        '    simp [ha] at h; rcases h with ⟨rfl, rfl⟩',
+        '    have hb := hinner p.1 ha',
+        '    unfold fsaShr; simp only [Nat.shiftRight_eq_div_pow]',
+        '    have hle_n : p.1.toNat ≤ ub.toNat := by omega',
+        '    have hdiv_n : p.1.toNat / 2 ^ sh ≤ ub.toNat / 2 ^ sh := Nat.div_le_div_right hle_n',
+        '    have hub_nn : 0 ≤ ub := by omega',
+        '    exact ⟨Int.natCast_nonneg _, by simp only [Int.ofNat_eq_natCast] at *; have h := Int.ofNat_le.mpr hdiv_n; rw [Int.natCast_ediv ub.toNat, Int.toNat_of_nonneg hub_nn] at h; exact h⟩',
+        'private theorem evalIOkOrOv_mulE_bd {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {a b : CExtIExpr} {va vb lhi rhi : Int}',
+        '    (ha : evalIOkOrOv cfg byteCap m env a va) (hb : evalIOkOrOv cfg byteCap m env b vb)',
+        '    (ha_ok : 0 ≤ va ∧ va ≤ lhi) (hb_ok : 0 ≤ vb ∧ vb ≤ rhi)',
+        '    (hl : inI64 lhi) (hr : inI64 rhi) (hp : inI64 (lhi * rhi))',
+        '    (ha_ov : ∀ v, evalExtI cfg byteCap m env FSA_OK a = some (v, FSA_ERR_OVERFLOW) → 0 ≤ v ∧ v ≤ lhi)',
+        '    (hb_ov : ∀ v, evalExtI cfg byteCap m env FSA_OK b = some (v, FSA_ERR_OVERFLOW) → 0 ≤ v ∧ v ≤ rhi)',
+        '    (hbe : ∀ err, err ≠ FSA_OK → ∃ x, evalExtI cfg byteCap m env err b = some (x, err) ∧ 0 ≤ x ∧ x ≤ rhi) :',
+        '    evalIOkOrOv cfg byteCap m env (.mulE a b) (va * vb) := by',
+        '  have h_in : ∀ x y, 0 ≤ x → x ≤ lhi → 0 ≤ y → y ≤ rhi → inI64 x ∧ inI64 y ∧ inI64 (x * y) := by',
+        '    intro x y hx0 hxl hy0 hyr; unfold inI64 Int64Min Int64Max at *',
+        '    have hxy : x * y ≤ lhi * rhi := Int.mul_le_mul hxl hyr hy0 (by omega)',
+        '    have hxy0 : 0 ≤ x * y := Int.mul_nonneg hx0 hy0',
+        '    exact ⟨⟨by omega, by omega⟩, ⟨by omega, by omega⟩, ⟨by omega, by omega⟩⟩',
+        '  rcases ha with ha | ⟨va\', ha⟩',
+        '  · rcases hb with hb | ⟨vb\', hb⟩',
+        '    · have hh := h_in va vb ha_ok.1 ha_ok.2 hb_ok.1 hb_ok.2',
+        '      exact Or.inl (by unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb]; dsimp only [Option.bind, Bind.bind]; simp [hh])',
+        '    · have hvb := hb_ov vb\' hb; have hh := h_in va vb\' ha_ok.1 ha_ok.2 hvb.1 hvb.2',
+        '      exact Or.inr ⟨va * vb\', by unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb]; dsimp only [Option.bind, Bind.bind]; simp [hh]⟩',
+        '  · rcases hbe FSA_ERR_OVERFLOW (by decide) with ⟨vb\', hb\', hvb0, hvbr⟩',
+        '    have hva := ha_ov va\' ha; have hh := h_in va\' vb\' hva.1 hva.2 hvb0 hvbr',
+        '    exact Or.inr ⟨va\' * vb\', by unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb\']; dsimp only [Option.bind, Bind.bind]; simp [hh]⟩',
+        '',
+        'private theorem evalIOkOrOv_shrE {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {a : CExtIExpr} {sh : Nat} {va : Int} (ha : evalIOkOrOv cfg byteCap m env a va) :',
+        '    evalIOkOrOv cfg byteCap m env (.shr a sh) (fsaShr va sh) := by',
+        '  rcases ha with ha | ⟨va\', ha⟩',
+        '  · exact Or.inl (by unfold evalExtI; rw [ha]; rfl)',
+        '  · exact Or.inr ⟨fsaShr va\' sh, by unfold evalExtI; rw [ha]; rfl⟩',
+        '',
+        'private theorem evalIOkOrOv_truncU {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {mod : Nat} {a : CExtIExpr} {va : Int} (ha : evalIOkOrOv cfg byteCap m env a va) :',
+        '    evalIOkOrOv cfg byteCap m env (.truncU mod a) (fsaTruncU mod va) := by',
+        '  rcases ha with ha | ⟨va\', ha⟩',
+        '  · exact Or.inl (by unfold evalExtI; rw [ha]; rfl)',
+        '  · exact Or.inr ⟨fsaTruncU mod va\', by unfold evalExtI; rw [ha]; rfl⟩',
+        '',
+        'private theorem evalIOkOrOv_rtAt {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {b : CExtBExpr} {off : CExtIExpr} {vb : Bytes} {vo : Int}',
+        '    (hb : evalBOkOrOv cfg byteCap m env b vb) (hcap : vb.length ≤ byteCap)',
+        '    (ho : evalIOkOrOv cfg byteCap m env off vo)',
+        '    (hoe : ∀ err, err ≠ FSA_OK → ∃ x, evalExtI cfg byteCap m env err off = some (x, err)) :',
+        '    evalIOkOrOv cfg byteCap m env (.rtAt b off) (FormalSpecAgent.byteAt vb vo) := by',
+        '  have hne : FSA_ERR_OVERFLOW ≠ FSA_OK := by decide',
+        '  rcases hb with hb | ⟨vb\', hb⟩',
+        '  · rcases ho with ho | ⟨vo\', ho⟩',
+        '    · exact Or.inl (by unfold evalExtI; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [ho]; dsimp only [Option.bind, Bind.bind]; rw [fsaAtOrZero_eq_byteAt byteCap vb vo hcap])',
+        '    · refine Or.inr ⟨(fsaAtOrZero byteCap vb vo\' FSA_ERR_OVERFLOW).1, ?_⟩',
+        '      unfold evalExtI; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [ho]; dsimp only [Option.bind, Bind.bind]',
+        '      exact congrArg (fun e => some ((fsaAtOrZero byteCap vb vo\' FSA_ERR_OVERFLOW).1, e)) (fsaAtOrZero_err_of_ne byteCap vb vo\' FSA_ERR_OVERFLOW hne)',
+        '  · rcases hoe FSA_ERR_OVERFLOW hne with ⟨vo\', ho\'⟩',
+        '    refine Or.inr ⟨(fsaAtOrZero byteCap vb\' vo\' FSA_ERR_OVERFLOW).1, ?_⟩',
+        '    unfold evalExtI; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [ho\']; dsimp only [Option.bind, Bind.bind]',
+        '    exact congrArg (fun e => some ((fsaAtOrZero byteCap vb\' vo\' FSA_ERR_OVERFLOW).1, e)) (fsaAtOrZero_err_of_ne byteCap vb\' vo\' FSA_ERR_OVERFLOW hne)',
+        '',
+        'private theorem evalIOkOrOv_bytesLen {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {b : CExtBExpr} {vb : Bytes} (hb : evalBOkOrOv cfg byteCap m env b vb) :',
+        '    evalIOkOrOv cfg byteCap m env (.bytesLen b) (Int.ofNat vb.length) := by',
+        '  rcases hb with hb | ⟨vb\', hb⟩',
+        '  · exact Or.inl (by unfold evalExtI; rw [hb]; rfl)',
+        '  · exact Or.inr ⟨Int.ofNat vb\'.length, by unfold evalExtI; rw [hb]; rfl⟩',
+        '',
+        'private theorem evalIOkOrOv_rtCsumv {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {ps : List CExtBExpr} {bss : List Bytes}',
+        '    (hp : evalBListOkOrOv cfg byteCap m env ps bss) (hcap : bss.flatten.length ≤ byteCap) :',
+        '    evalIOkOrOv cfg byteCap m env (.rtCsumv ps) (ValueOps.checksum bss.flatten) := by',
+        '  have hne : FSA_ERR_OVERFLOW ≠ FSA_OK := by decide',
+        '  rcases hp with hp | ⟨bss\', hp⟩',
+        '  · exact Or.inl (by unfold evalExtI; rw [hp]; dsimp only [Option.bind, Bind.bind]; rw [fsaChecksum16v_ok byteCap bss hcap])',
+        '  · refine Or.inr ⟨0, ?_⟩',
+        '    unfold evalExtI; rw [hp]; dsimp only [Option.bind, Bind.bind]; unfold fsaChecksum16v; simp [hne]',
+        '',
+        'private theorem evalBOkOrOv_concatv {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {ps : List CExtBExpr} {bss : List Bytes}',
+        '    (hp : evalBListOkOrOv cfg byteCap m env ps bss) (hcap : bss.flatten.length ≤ byteCap) :',
+        '    evalBOkOrOv cfg byteCap m env (.rtConcatv ps) bss.flatten := by',
+        '  have hne : FSA_ERR_OVERFLOW ≠ FSA_OK := by decide',
+        '  rcases hp with hp | ⟨bss\', hp⟩',
+        '  · exact Or.inl (by unfold evalExtB; rw [hp]; dsimp only [Option.bind, Bind.bind]; rw [fsaConcatv_ok byteCap bss hcap])',
+        '  · refine Or.inr ⟨[], ?_⟩',
+        '    unfold evalExtB; rw [hp]; dsimp only [Option.bind, Bind.bind]; unfold fsaConcatv; simp [hne]',
+        '',
+        'private theorem evalIOkOrOv_rtMul {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {a b : CExtIExpr} {va vb : Int}',
+        '    (ha : evalIOkOrOv cfg byteCap m env a va)',
+        '    (hb : evalIOkOrOv cfg byteCap m env b vb)',
+        '    (hbe : ∀ err, err ≠ FSA_OK → ∃ vb\', evalExtI cfg byteCap m env err b = some (vb\', err)) :',
+        '    evalIOkOrOv cfg byteCap m env (.rtMul a b) (va * vb) := by',
+        '  have hne : FSA_ERR_OVERFLOW ≠ FSA_OK := by decide',
+        '  rcases ha with ha | ⟨va\', ha⟩',
+        '  · rcases hb with hb | ⟨vb\', hb⟩',
+        '    · by_cases hok : inI64 va ∧ inI64 vb ∧ inI64 (va * vb)',
+        '      · exact Or.inl (by unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb]; dsimp only [Option.bind, Bind.bind]; unfold fsaMul; split <;> (first | rfl | (exfalso; unfold inI64 Int64Min Int64Max at *; grind)))',
+        '      · have hsn : (fsaMul va vb FSA_OK).2 = FSA_ERR_OVERFLOW := by',
+        '          unfold fsaMul',
+        '          split',
+        '          · exact absurd (by assumption) hok',
+        '          · simp [FSA_OK]',
+        '        refine Or.inr ⟨(fsaMul va vb FSA_OK).1, ?_⟩',
+        '        unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb]; dsimp only [Option.bind, Bind.bind]',
+        '        exact congrArg (fun e => some ((fsaMul va vb FSA_OK).1, e)) hsn',
+        '    · have hsn : (fsaMul va vb\' FSA_ERR_OVERFLOW).2 = FSA_ERR_OVERFLOW := by unfold fsaMul; split <;> simp [hne]',
+        '      refine Or.inr ⟨(fsaMul va vb\' FSA_ERR_OVERFLOW).1, ?_⟩',
+        '      unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb]; dsimp only [Option.bind, Bind.bind]',
+        '      exact congrArg (fun e => some ((fsaMul va vb\' FSA_ERR_OVERFLOW).1, e)) hsn',
+        '  · rcases hbe FSA_ERR_OVERFLOW hne with ⟨vb\', hb⟩',
+        '    have hsn : (fsaMul va\' vb\' FSA_ERR_OVERFLOW).2 = FSA_ERR_OVERFLOW := by unfold fsaMul; split <;> simp [hne]',
+        '    refine Or.inr ⟨(fsaMul va\' vb\' FSA_ERR_OVERFLOW).1, ?_⟩',
+        '    unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb]; dsimp only [Option.bind, Bind.bind]',
+        '    exact congrArg (fun e => some ((fsaMul va\' vb\' FSA_ERR_OVERFLOW).1, e)) hsn',
+        '',
+        'private theorem evalIOkOrOv_min {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {a b : CExtIExpr} {va vb : Int}',
+        '    (ha : evalIOkOrOv cfg byteCap m env a va)',
+        '    (hb : evalIOkOrOv cfg byteCap m env b vb)',
+        '    (hbe : ∀ err, err ≠ FSA_OK → ∃ vb\', evalExtI cfg byteCap m env err b = some (vb\', err)) :',
+        '    evalIOkOrOv cfg byteCap m env (.minE a b) (min va vb) := by',
+        '  rcases ha with ha | ⟨va\', ha⟩',
+        '  · rcases hb with hb | ⟨vb\', hb⟩',
+        '    · exact Or.inl (by unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb]; dsimp only [Option.bind, Bind.bind]; unfold fsaMin; congr 1; congr 1; rw [Int.min_def]; split <;> omega)',
+        '    · exact Or.inr ⟨fsaMin va vb\', by unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb]⟩',
+        '  · rcases hbe FSA_ERR_OVERFLOW (by decide) with ⟨vb\', hb⟩',
+        '    exact Or.inr ⟨fsaMin va\' vb\', by unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb]⟩',
+        '',
+        'private theorem evalIOkOrOv_ite_sc {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {c t e : CExtIExpr} {p : Prop} [Decidable p] {vt ve : Int}',
+        '    (hc : evalPOkOrOv cfg byteCap m env c p)',
+        '    (ht : p → evalIOkOrOv cfg byteCap m env t vt)',
+        '    (he : ¬p → evalIOkOrOv cfg byteCap m env e ve)',
+        '    (hte : ∀ err, err ≠ FSA_OK → ∃ x, evalExtI cfg byteCap m env err t = some (x, err))',
+        '    (hee : ∀ err, err ≠ FSA_OK → ∃ x, evalExtI cfg byteCap m env err e = some (x, err)) :',
+        '    evalIOkOrOv cfg byteCap m env (.iteE c t e) (if p then vt else ve) := by',
+        '  rcases hc with hc | ⟨vc, hc⟩',
+        '  · by_cases hp : p',
+        '    · simp only [hp, ite_true] at hc ⊢',
+        '      rcases ht hp with ht_ok | ⟨v\', ht_ov⟩',
+        '      · exact Or.inl (by unfold evalExtI; rw [hc]; dsimp only [Option.bind, Bind.bind]; simp [ht_ok])',
+        '      · exact Or.inr ⟨v\', by unfold evalExtI; rw [hc]; dsimp only [Option.bind, Bind.bind]; simp [ht_ov]⟩',
+        '    · simp only [hp, ite_false] at hc ⊢',
+        '      rcases he hp with he_ok | ⟨v\', he_ov⟩',
+        '      · exact Or.inl (by unfold evalExtI; rw [hc]; dsimp only [Option.bind, Bind.bind]; simp [he_ok])',
+        '      · exact Or.inr ⟨v\', by unfold evalExtI; rw [hc]; dsimp only [Option.bind, Bind.bind]; simp [he_ov]⟩',
+        '  · rcases hte FSA_ERR_OVERFLOW (by decide) with ⟨vt\', hte\'⟩',
+        '    rcases hee FSA_ERR_OVERFLOW (by decide) with ⟨ve\', hee\'⟩',
+        '    by_cases hvc : vc = 0',
+        '    · exact Or.inr ⟨ve\', by unfold evalExtI; rw [hc]; dsimp only [Option.bind, Bind.bind]; simp [hvc, hee\']⟩',
+        '    · exact Or.inr ⟨vt\', by unfold evalExtI; rw [hc]; dsimp only [Option.bind, Bind.bind]; simp [hvc, hte\']⟩',
+        '',
+        'private theorem fsaAtOrZero_err_snd {cap : Nat} {vb : Bytes} {vo err : Int} (he : err ≠ FSA_OK) :',
+        '    (fsaAtOrZero cap vb vo err).2 = err := by',
+        '  unfold fsaAtOrZero; split',
+        '  · simp [he]',
+        '  · split',
+        '    · simp',
+        '    · cases vb[vo.toNat]? <;> rfl',
+        'private theorem fsaAdd_err_snd_p {a b err : Int} (he : err ≠ FSA_OK) : (fsaAdd a b err).2 = err := by',
+        '  have h0 : err ≠ 0 := he',
+        '  unfold fsaAdd; split <;> simp [h0]',
+        'private theorem fsaReadU16be_err_snd {cap : Nat} {vb : Bytes} {vo err : Int} (he : err ≠ FSA_OK) :',
+        '    (fsaReadU16be cap vb vo err).2 = err := by',
+        '  unfold fsaReadU16be; dsimp only',
+        '  have h0 := fsaAtOrZero_err_snd (cap := cap) (vb := vb) (vo := vo) he',
+        '  have h1 := fsaAdd_err_snd_p (a := vo) (b := 1) (err := (fsaAtOrZero cap vb vo err).2) (by rw [h0]; exact he)',
+        '  have h2 := fsaAtOrZero_err_snd (cap := cap) (vb := vb) (vo := (fsaAdd vo 1 (fsaAtOrZero cap vb vo err).2).1) (err := (fsaAdd vo 1 (fsaAtOrZero cap vb vo err).2).2) (by rw [h1, h0]; exact he)',
+        '  rw [h2, h1, h0]',
+        'private theorem evalIOkOrOv_rtU16be_rtSlice {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {b : CExtBExpr} {off cnt rdOff : CExtIExpr} {vb : Bytes} {vo vc vr : Int}',
+        '    (hb : evalExtB cfg byteCap m env FSA_OK b = some (vb, FSA_OK))',
+        '    (hcap : vb.length ≤ byteCap)',
+        '    (ho : evalIOkOrOv cfg byteCap m env off vo)',
+        '    (hc : evalIOkOrOv cfg byteCap m env cnt vc)',
+        '    (hr : evalExtI cfg byteCap m env FSA_OK rdOff = some (vr, FSA_OK))',
+        '    (hsum : inI64 (vr + 1))',
+        '    (hce : ∀ err, err ≠ FSA_OK → ∃ x, evalExtI cfg byteCap m env err cnt = some (x, err))',
+        '    (hre : ∀ err, err ≠ FSA_OK → ∃ x, evalExtI cfg byteCap m env err rdOff = some (x, err)) :',
+        '    evalIOkOrOv cfg byteCap m env (.rtU16be (.rtSlice b off cnt) rdOff) (FormalSpecAgent.byteAt (byteSlice vb vo vc) vr * 256 + FormalSpecAgent.byteAt (byteSlice vb vo vc) (vr + 1)) := by',
+        '  have hne : FSA_ERR_OVERFLOW ≠ FSA_OK := by decide',
+        '  rcases ho with ho | ⟨vo\', ho⟩',
+        '  · rcases hc with hc | ⟨vc\', hc⟩',
+        '    · refine Or.inl ?_',
+        '      unfold evalExtI evalExtB; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [ho]; dsimp only [Option.bind, Bind.bind]; rw [hc]; dsimp only [Option.bind, Bind.bind]',
+        '      rw [fsaSliceSub_eq_byteSlice byteCap vb vo vc hcap]; dsimp only [Option.bind, Bind.bind]; rw [hr]; dsimp only [Option.bind, Bind.bind]',
+        '      have hsl : (byteSlice vb vo vc).length ≤ byteCap := by simp only [byteSlice, List.length_take, List.length_drop]; omega',
+        '      rw [fsaReadU16be_ok byteCap (byteSlice vb vo vc) vr hsl hsum]',
+        '    · rcases hre FSA_ERR_OVERFLOW hne with ⟨vr\', hre\'⟩',
+        '      have hs : (fsaSliceSub byteCap vb vo vc\' FSA_ERR_OVERFLOW).2 = FSA_ERR_OVERFLOW := by unfold fsaSliceSub; split <;> (first | simp [hne] | rfl | (split <;> (first | rfl | simp [hne])))',
+        '      have h16 := fsaReadU16be_err_snd (cap := byteCap) (vb := (fsaSliceSub byteCap vb vo vc\' FSA_ERR_OVERFLOW).1) (vo := vr\') hne',
+        '      refine Or.inr ⟨(fsaReadU16be byteCap (fsaSliceSub byteCap vb vo vc\' FSA_ERR_OVERFLOW).1 vr\' FSA_ERR_OVERFLOW).1, ?_⟩',
+        '      unfold evalExtI evalExtB; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [ho]; dsimp only [Option.bind, Bind.bind]; rw [hc]; dsimp only [Option.bind, Bind.bind]',
+        '      simp only [hs, hre\', Option.bind, Bind.bind]',
+        '      exact congrArg (fun e => some ((fsaReadU16be byteCap (fsaSliceSub byteCap vb vo vc\' FSA_ERR_OVERFLOW).1 vr\' FSA_ERR_OVERFLOW).1, e)) h16',
+        '  · rcases hce FSA_ERR_OVERFLOW hne with ⟨vc\', hce\'⟩',
+        '    rcases hre FSA_ERR_OVERFLOW hne with ⟨vr\', hre\'⟩',
+        '    have hs : (fsaSliceSub byteCap vb vo\' vc\' FSA_ERR_OVERFLOW).2 = FSA_ERR_OVERFLOW := by unfold fsaSliceSub; split <;> (first | simp [hne] | rfl | (split <;> (first | rfl | simp [hne])))',
+        '    have h16 := fsaReadU16be_err_snd (cap := byteCap) (vb := (fsaSliceSub byteCap vb vo\' vc\' FSA_ERR_OVERFLOW).1) (vo := vr\') hne',
+        '    refine Or.inr ⟨(fsaReadU16be byteCap (fsaSliceSub byteCap vb vo\' vc\' FSA_ERR_OVERFLOW).1 vr\' FSA_ERR_OVERFLOW).1, ?_⟩',
+        '    unfold evalExtI evalExtB; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [ho]; dsimp only [Option.bind, Bind.bind]; rw [hce\']; dsimp only [Option.bind, Bind.bind]',
+        '    simp only [hs, hre\', Option.bind, Bind.bind]',
+        '    exact congrArg (fun e => some ((fsaReadU16be byteCap (fsaSliceSub byteCap vb vo\' vc\' FSA_ERR_OVERFLOW).1 vr\' FSA_ERR_OVERFLOW).1, e)) h16',
+        '',
+        'private theorem evalIOkOrOv_bytesLen_rtSlice {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
+        '    {b : CExtBExpr} {off cnt : CExtIExpr} {vb : Bytes} {vo vc : Int}',
+        '    (hb : evalExtB cfg byteCap m env FSA_OK b = some (vb, FSA_OK))',
+        '    (hcap : vb.length ≤ byteCap)',
+        '    (ho : evalIOkOrOv cfg byteCap m env off vo)',
+        '    (hc : evalIOkOrOv cfg byteCap m env cnt vc)',
+        '    (hce : ∀ err, err ≠ FSA_OK → ∃ x, evalExtI cfg byteCap m env err cnt = some (x, err)) :',
+        '    evalIOkOrOv cfg byteCap m env (.bytesLen (.rtSlice b off cnt)) (Int.ofNat (byteSlice vb vo vc).length) := by',
+        '  have hne : FSA_ERR_OVERFLOW ≠ FSA_OK := by decide',
+        '  rcases ho with ho | ⟨vo\', ho⟩',
+        '  · rcases hc with hc | ⟨vc\', hc⟩',
+        '    · refine Or.inl ?_',
+        '      unfold evalExtI evalExtB; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [ho]; dsimp only [Option.bind, Bind.bind]; rw [hc]; dsimp only [Option.bind, Bind.bind]',
+        '      rw [fsaSliceSub_eq_byteSlice byteCap vb vo vc hcap]',
+        '    · refine Or.inr ⟨Int.ofNat (fsaSliceSub byteCap vb vo vc\' FSA_ERR_OVERFLOW).1.length, ?_⟩',
+        '      unfold evalExtI evalExtB; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [ho]; dsimp only [Option.bind, Bind.bind]; rw [hc]; dsimp only [Option.bind, Bind.bind]',
+        '      have hs : (fsaSliceSub byteCap vb vo vc\' FSA_ERR_OVERFLOW).2 = FSA_ERR_OVERFLOW := by unfold fsaSliceSub; split <;> (first | simp [hne] | rfl | (split <;> (first | rfl | simp [hne])))',
+        '      exact congrArg (fun e => some (Int.ofNat (fsaSliceSub byteCap vb vo vc\' FSA_ERR_OVERFLOW).1.length, e)) hs',
+        '  · rcases hce FSA_ERR_OVERFLOW hne with ⟨vc\', hce\'⟩',
+        '    refine Or.inr ⟨Int.ofNat (fsaSliceSub byteCap vb vo\' vc\' FSA_ERR_OVERFLOW).1.length, ?_⟩',
+        '    unfold evalExtI evalExtB; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [ho]; dsimp only [Option.bind, Bind.bind]; rw [hce\']; dsimp only [Option.bind, Bind.bind]',
+        '    have hs : (fsaSliceSub byteCap vb vo\' vc\' FSA_ERR_OVERFLOW).2 = FSA_ERR_OVERFLOW := by unfold fsaSliceSub; split <;> (first | simp [hne] | rfl | (split <;> (first | rfl | simp [hne])))',
+        '    exact congrArg (fun e => some (Int.ofNat (fsaSliceSub byteCap vb vo\' vc\' FSA_ERR_OVERFLOW).1.length, e)) hs',
         '',
         'private theorem evalPOkOrOv_not {cfg : CExtRuntimeCfg} {byteCap : Nat} {m : CExtMachine} {env : CExtEnv}',
         '    {a : CExtIExpr} {pa : Bool} (ha : evalPOkOrOv cfg byteCap m env a pa) :',
@@ -2403,6 +2773,62 @@ def _render_timed_lean_proof_file(
         '  unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb]',
         '  have : inI64 va ∧ inI64 vb ∧ inI64 (va + vb) := by unfold inI64 Int64Min Int64Max at *; constructor <;> (try constructor) <;> omega',
         '  simp [this]',
+        'private theorem fsaAtOrZero_err_bd {cap : Nat} {vb : Bytes} {vo err : Int} (he : err ≠ FSA_OK) :',
+        '    (0 : Int) ≤ (fsaAtOrZero cap vb vo err).1 ∧ (fsaAtOrZero cap vb vo err).1 ≤ 255 ∧ (fsaAtOrZero cap vb vo err).2 = err := by',
+        '  have h0 : err ≠ 0 := he',
+        '  unfold fsaAtOrZero',
+        '  split',
+        '  · simp [he]',
+        '  · split',
+        '    · simp',
+        '    · cases hvb : vb[vo.toNat]? with',
+        '      | none => simp',
+        '      | some b => exact ⟨Int.natCast_nonneg b.val, Int.ofNat_le.mpr (Nat.le_of_lt_succ b.isLt), rfl⟩',
+        'private theorem fsaAdd_err_snd {a b err : Int} (he : err ≠ FSA_OK) : (fsaAdd a b err).2 = err := by',
+        '  have h0 : err ≠ 0 := he',
+        '  unfold fsaAdd; split <;> simp [h0]',
+        'private theorem fsaReadU16be_err_bd {cap : Nat} {vb : Bytes} {vo err : Int} (he : err ≠ FSA_OK) :',
+        '    (0 : Int) ≤ (fsaReadU16be cap vb vo err).1 ∧ (fsaReadU16be cap vb vo err).1 ≤ 65535 ∧ (fsaReadU16be cap vb vo err).2 = err := by',
+        '  unfold fsaReadU16be; dsimp only',
+        '  have h0 := fsaAtOrZero_err_bd (cap := cap) (vb := vb) (vo := vo) he',
+        '  have h1 := fsaAdd_err_snd (a := vo) (b := 1) (err := (fsaAtOrZero cap vb vo err).2) (by rw [h0.2.2]; exact he)',
+        '  have h2 := fsaAtOrZero_err_bd (cap := cap) (vb := vb) (vo := (fsaAdd vo 1 (fsaAtOrZero cap vb vo err).2).1) (err := (fsaAdd vo 1 (fsaAtOrZero cap vb vo err).2).2) (by rw [h1, h0.2.2]; exact he)',
+        '  exact ⟨by omega, by omega, by rw [h2.2.2, h1, h0.2.2]⟩',
+        'private theorem fsaReadU32be_err_bd {cap : Nat} {vb : Bytes} {vo err : Int} (he : err ≠ FSA_OK) :',
+        '    (0 : Int) ≤ (fsaReadU32be cap vb vo err).1 ∧ (fsaReadU32be cap vb vo err).1 ≤ 4294967295 ∧ (fsaReadU32be cap vb vo err).2 = err := by',
+        '  unfold fsaReadU32be; dsimp only',
+        '  have h0 := fsaReadU16be_err_bd (cap := cap) (vb := vb) (vo := vo) he',
+        '  have h1 := fsaAdd_err_snd (a := vo) (b := 2) (err := (fsaReadU16be cap vb vo err).2) (by rw [h0.2.2]; exact he)',
+        '  have h2 := fsaReadU16be_err_bd (cap := cap) (vb := vb) (vo := (fsaAdd vo 2 (fsaReadU16be cap vb vo err).2).1) (err := (fsaAdd vo 2 (fsaReadU16be cap vb vo err).2).2) (by rw [h1, h0.2.2]; exact he)',
+        '  exact ⟨by omega, by omega, by rw [h2.2.2, h1, h0.2.2]⟩',
+        'private theorem evalExtI_rtU16be_err_bd {cfg : CExtRuntimeCfg} {cap : Nat} {m : CExtMachine} {env : CExtEnv} {err : Int} {b : CExtBExpr} {off : CExtIExpr}',
+        '    (he : err ≠ FSA_OK) (hb : ∃ x, evalExtB cfg cap m env err b = some (x, err))',
+        '    (ho : ∃ x, evalExtI cfg cap m env err off = some (x, err)) :',
+        '    ∃ v, evalExtI cfg cap m env err (.rtU16be b off) = some (v, err) ∧ (0 : Int) ≤ v ∧ v ≤ 65535 := by',
+        '  rcases hb with ⟨vb, hb⟩; rcases ho with ⟨vo, ho⟩',
+        '  have hr := fsaReadU16be_err_bd (cap := cap) (vb := vb) (vo := vo) he',
+        '  refine ⟨(fsaReadU16be cap vb vo err).1, ?_, hr.1, hr.2.1⟩',
+        '  unfold evalExtI; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [ho]; dsimp only [Option.bind, Bind.bind]',
+        '  exact congrArg (fun e => some ((fsaReadU16be cap vb vo err).1, e)) hr.2.2',
+        'private theorem evalExtI_rtU32be_err_bd {cfg : CExtRuntimeCfg} {cap : Nat} {m : CExtMachine} {env : CExtEnv} {err : Int} {b : CExtBExpr} {off : CExtIExpr}',
+        '    (he : err ≠ FSA_OK) (hb : ∃ x, evalExtB cfg cap m env err b = some (x, err))',
+        '    (ho : ∃ x, evalExtI cfg cap m env err off = some (x, err)) :',
+        '    ∃ v, evalExtI cfg cap m env err (.rtU32be b off) = some (v, err) ∧ (0 : Int) ≤ v ∧ v ≤ 4294967295 := by',
+        '  rcases hb with ⟨vb, hb⟩; rcases ho with ⟨vo, ho⟩',
+        '  have hr := fsaReadU32be_err_bd (cap := cap) (vb := vb) (vo := vo) he',
+        '  refine ⟨(fsaReadU32be cap vb vo err).1, ?_, hr.1, hr.2.1⟩',
+        '  unfold evalExtI; rw [hb]; dsimp only [Option.bind, Bind.bind]; rw [ho]; dsimp only [Option.bind, Bind.bind]',
+        '  exact congrArg (fun e => some ((fsaReadU32be cap vb vo err).1, e)) hr.2.2',
+        'private theorem evalExtI_iteE_err_bd {cfg : CExtRuntimeCfg} {cap : Nat} {m : CExtMachine} {env : CExtEnv} {err : Int} {c t f : CExtIExpr} {lo hi : Int}',
+        '    (hc : ∃ x, evalExtI cfg cap m env err c = some (x, err))',
+        '    (ht : ∃ v, evalExtI cfg cap m env err t = some (v, err) ∧ lo ≤ v ∧ v ≤ hi)',
+        '    (hf : ∃ v, evalExtI cfg cap m env err f = some (v, err) ∧ lo ≤ v ∧ v ≤ hi) :',
+        '    ∃ v, evalExtI cfg cap m env err (.iteE c t f) = some (v, err) ∧ lo ≤ v ∧ v ≤ hi := by',
+        '  rcases hc with ⟨vc, hc⟩; rcases ht with ⟨vt, ht, htlo, hthi⟩; rcases hf with ⟨vf, hf, hflo, hfhi⟩',
+        '  unfold evalExtI; rw [hc]; dsimp only [Option.bind, Bind.bind]',
+        '  split',
+        '  · exact ⟨vt, ht, htlo, hthi⟩',
+        '  · exact ⟨vf, hf, hflo, hfhi⟩',
         'private theorem evalExtI_subE_err_bd {cfg : CExtRuntimeCfg} {cap : Nat} {m : CExtMachine} {env : CExtEnv} {err : Int} {a b : CExtIExpr}',
         '    {lo1 hi1 lo2 hi2 : Int}',
         '    (ha : ∃ v, evalExtI cfg cap m env err a = some (v, err) ∧ lo1 ≤ v ∧ v ≤ hi1)',
@@ -2643,6 +3069,46 @@ def _render_timed_lean_proof_file(
         '    ∃ x, evalExtI cfg cap m env err (.rtMulCert a b) = some (x, err) := by',
         '  rcases ha with ⟨va, ha⟩; rcases hb with ⟨vb, hb⟩',
         '  exact ⟨(fsaMul va vb err).1, by unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb]; simp only [Option.bind, Bind.bind, hs, ↓reduceIte]; exact congrArg some (Prod.ext rfl (fsaMul_err_of_ne va vb err he))⟩',
+        'private theorem evalExtI_svar_err_bd {cfg : CExtRuntimeCfg} {cap : Nat} {m : CExtMachine} {env : CExtEnv} {err : Int} (sl : Nat) {lo hi : Int}',
+        '    (hbd : lo ≤ m.svars sl ∧ m.svars sl ≤ hi) :',
+        '    ∃ v, evalExtI cfg cap m env err (.stateVar sl) = some (v, err) ∧ lo ≤ v ∧ v ≤ hi := ⟨m.svars sl, rfl, hbd.1, hbd.2⟩',
+        'private theorem evalExtI_rtAddCert_fast_err_bd {cfg : CExtRuntimeCfg} {cap : Nat} {m : CExtMachine} {env : CExtEnv} {err : Int} {a b : CExtIExpr}',
+        '    {lo1 hi1 lo2 hi2 : Int} (hs : cfg.strictArith = false)',
+        '    (ha : ∃ v, evalExtI cfg cap m env err a = some (v, err) ∧ lo1 ≤ v ∧ v ≤ hi1)',
+        '    (hb : ∃ v, evalExtI cfg cap m env err b = some (v, err) ∧ lo2 ≤ v ∧ v ≤ hi2)',
+        '    (h1 : inI64 lo1 ∧ inI64 hi1) (h2 : inI64 lo2 ∧ inI64 hi2) (h3 : inI64 (lo1 + lo2) ∧ inI64 (hi1 + hi2)) :',
+        '    ∃ v, evalExtI cfg cap m env err (.rtAddCert a b) = some (v, err) ∧ (lo1 + lo2) ≤ v ∧ v ≤ (hi1 + hi2) := by',
+        '  rcases ha with ⟨va, ha, hlo1, hhi1⟩; rcases hb with ⟨vb, hb, hlo2, hhi2⟩',
+        '  refine ⟨va + vb, ?_, by omega, by omega⟩',
+        '  unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb]',
+        '  have hh : inI64 va ∧ inI64 vb ∧ inI64 (va + vb) := by unfold inI64 Int64Min Int64Max at *; constructor <;> (try constructor) <;> omega',
+        '  simp [Option.bind, Bind.bind, hs, fsaAddCertFast, hh]',
+        'private theorem evalExtI_rtSubCert_fast_err_bd {cfg : CExtRuntimeCfg} {cap : Nat} {m : CExtMachine} {env : CExtEnv} {err : Int} {a b : CExtIExpr}',
+        '    {lo1 hi1 lo2 hi2 : Int} (hs : cfg.strictArith = false)',
+        '    (ha : ∃ v, evalExtI cfg cap m env err a = some (v, err) ∧ lo1 ≤ v ∧ v ≤ hi1)',
+        '    (hb : ∃ v, evalExtI cfg cap m env err b = some (v, err) ∧ lo2 ≤ v ∧ v ≤ hi2)',
+        '    (h1 : inI64 lo1 ∧ inI64 hi1) (h2 : inI64 lo2 ∧ inI64 hi2) (h3 : inI64 (lo1 - hi2) ∧ inI64 (hi1 - lo2)) :',
+        '    ∃ v, evalExtI cfg cap m env err (.rtSubCert a b) = some (v, err) ∧ (lo1 - hi2) ≤ v ∧ v ≤ (hi1 - lo2) := by',
+        '  rcases ha with ⟨va, ha, hlo1, hhi1⟩; rcases hb with ⟨vb, hb, hlo2, hhi2⟩',
+        '  refine ⟨va - vb, ?_, by omega, by omega⟩',
+        '  unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb]',
+        '  have hh : inI64 va ∧ inI64 vb ∧ inI64 (va - vb) := by unfold inI64 Int64Min Int64Max at *; constructor <;> (try constructor) <;> omega',
+        '  simp [Option.bind, Bind.bind, hs, fsaSubCertFast, hh]',
+        'private theorem evalExtI_rtMulCert_fast_err_bd_nn {cfg : CExtRuntimeCfg} {cap : Nat} {m : CExtMachine} {env : CExtEnv} {err : Int} {a b : CExtIExpr} {llo lhi rlo rhi : Int}',
+        '    (hs : cfg.strictArith = false)',
+        '    (ha : ∃ x, evalExtI cfg cap m env err a = some (x, err) ∧ llo ≤ x ∧ x ≤ lhi)',
+        '    (hb : ∃ x, evalExtI cfg cap m env err b = some (x, err) ∧ rlo ≤ x ∧ x ≤ rhi)',
+        '    (hll : 0 ≤ llo) (hrl : 0 ≤ rlo) (hla : lhi ≤ Int64Max) (hrb : rhi ≤ Int64Max) (hprod : lhi * rhi ≤ Int64Max) :',
+        '    ∃ v, evalExtI cfg cap m env err (.rtMulCert a b) = some (v, err) ∧ (0 : Int) ≤ v ∧ v ≤ lhi * rhi := by',
+        '  rcases ha with ⟨va, ha, ha1, ha2⟩; rcases hb with ⟨vb, hb, hb1, hb2⟩',
+        '  have h0 : 0 ≤ va * vb := Int.mul_nonneg (by omega) (by omega)',
+        '  have h1 : va * vb ≤ lhi * vb := Int.mul_le_mul_of_nonneg_right ha2 (by omega)',
+        '  have h2 : lhi * vb ≤ lhi * rhi := Int.mul_le_mul_of_nonneg_left hb2 (by omega)',
+        '  have hle : va * vb ≤ lhi * rhi := Int.le_trans h1 h2',
+        '  have hi_a : inI64 va := by unfold inI64 Int64Min Int64Max at *; omega',
+        '  have hi_b : inI64 vb := by unfold inI64 Int64Min Int64Max at *; omega',
+        '  have hi_p : inI64 (va * vb) := by unfold inI64 Int64Min Int64Max at *; omega',
+        '  exact ⟨va * vb, by unfold evalExtI; rw [ha]; dsimp only [Option.bind, Bind.bind]; rw [hb]; simp [Option.bind, Bind.bind, hs, fsaMulCertFast, hi_a, hi_b, hi_p], h0, hle⟩',
         '',
         'private theorem fsa_byteAt_range (bs : Bytes) (off : Int) : 0 ≤ FormalSpecAgent.byteAt bs off ∧ FormalSpecAgent.byteAt bs off ≤ 255 := by',
         '  unfold FormalSpecAgent.byteAt',
@@ -3506,7 +3972,7 @@ def _render_timed_lean_proof_file(
         '        c\'.state = c.state → c\'.nowMs = c.nowMs →',
         '        (∀ j, c\'.svars j = c.svars j) →',
         '        (∀ j, j ≠ slot → c\'.bvars j = c.bvars j) →',
-        '        (c\'.bvars slot).length ≤ cm.bvarCaps.getD slot 0 →',
+        '        c\'.bvars slot = bs →',
         '        (∀ j, c\'.active j = c.active j) →',
         '        (∀ j, c\'.due j = c.due j) →',
         '        ∃ cf emf sf iemf,',
@@ -3522,7 +3988,7 @@ def _render_timed_lean_proof_file(
         '  dsimp only [TypedMachine.work]; rw [hir]',
         '  exact hcont (setExtBVar c slot bs) { s with values := setValue .octets irSlot bs s.values }',
         '    hrel\' rfl rfl rfl (fun _ => rfl) (fun j hj => by simp [setExtBVar, hj])',
-        '    (by simpa [setExtBVar, List.getD_eq_getElem?_getD] using hcap) (fun _ => rfl) (fun _ => rfl)',
+        '    (by simp [setExtBVar]) (fun _ => rfl) (fun _ => rfl)',
         '',
         'private theorem ls_let_int_step {cfg : CExtRuntimeCfg} {cm : CExtModule}',
         '    {c : CExtMachine} {s : Snapshot} {env : CExtEnv} {fields : TypedIR.Values}',
@@ -3647,7 +4113,7 @@ def _render_timed_lean_proof_file(
         '        c\'.state = c.state → c\'.nowMs = c.nowMs →',
         '        (∀ j, c\'.svars j = c.svars j) →',
         '        (∀ j, j ≠ slot → c\'.bvars j = c.bvars j) →',
-        '        (c\'.bvars slot).length ≤ cm.bvarCaps.getD slot 0 →',
+        '        c\'.bvars slot = bs →',
         '        (∀ j, c\'.active j = c.active j) →',
         '        (∀ j, c\'.due j = c.due j) →',
         '        ∃ cf emf e sf iemf,',
@@ -3661,7 +4127,7 @@ def _render_timed_lean_proof_file(
         '  dsimp only [TypedMachine.work]; rw [hir]',
         '  exact hcont (setExtBVar c slot bs) { s with values := setValue .octets irSlot bs s.values }',
         '    hrel\' rfl rfl rfl (fun _ => rfl) (fun j hj => by simp [setExtBVar, hj])',
-        '    (by simpa [setExtBVar, List.getD_eq_getElem?_getD] using hcap) (fun _ => rfl) (fun _ => rfl)',
+        '    (by simp [setExtBVar]) (fun _ => rfl) (fun _ => rfl)',
         '',
         'private theorem ls_bc_if_append_bvar_step {cfg : CExtRuntimeCfg} {cm : CExtModule}',
         '    {c : CExtMachine} {s : Snapshot} {env : CExtEnv} {fields : TypedIR.Values}',
@@ -3806,7 +4272,7 @@ def _render_timed_lean_proof_file(
             sig_v, ty_v, hyp_v, new_e = '(v : Int) (b : Bool)', '.boolean', '(hvb : v = if b then 1 else 0)', '⟨hvb, by cases b <;> simp [hvb]⟩'
             val_e = 'b'
         elif vt == 'seq32':
-            sig_v, ty_v, hyp_v, new_e = '(v : Int) (sv : ValueOps.Seq32)', '.sequence', '(hvs : v = Int.ofNat sv.val)', '⟨hvs, by omega, by have := sv.isLt; omega⟩'
+            sig_v, ty_v, hyp_v, new_e = '(v : Int) (sv : ValueOps.Seq32)', '.sequence', '(hvs : v = Int.ofNat sv.val)', '⟨hvs, by rw [hvs]; exact Int.natCast_nonneg _, by have := sv.isLt; rw [hvs, Int.ofNat_eq_natCast]; omega⟩'
             val_e = 'sv'
         else:
             continue
@@ -4186,7 +4652,7 @@ def _render_timed_lean_proof_file(
             f'    evalExtInvs cfg_{tag} cModule_{tag}.byteCap {c_init_name} emptyEnv FSA_OK cModule_{tag}.invariants = some (true, FSA_OK) := by',
             f'  refine ⟨?_, ?_⟩',
             f'  · refine ⟨rfl, rfl, by decide, ?_, ?_, by simp [Approved.initial], by simp [Approved.initial], by intro i hi ha; simp [{c_init_name}] at ha⟩',
-            f'    · simp [{c_init_name}, Approved.initial, inI64, Int64Min, Int64Max]',
+            f'    · simp [{c_init_name}, Approved.initial, inI64, Int64Min, Int64Max]; try decide',
             f'    · simp [{c_init_name}, Approved.initial]',
             f'  · decide',
             '',
@@ -4380,7 +4846,7 @@ def _render_timed_lean_proof_file(
         for ri, g in enumerate(tb_m['rule_gidx']):
             gidx_to_rule.setdefault(g, ri)
 
-        def _emit_guard_eval_term(e: dict[str, Any], krow_g: list[int] | None = None, sc_init: list[str] | None = None, as_int: bool = False) -> str:
+        def _emit_guard_eval_term(e: dict[str, Any], krow_g: list[int] | None = None, sc_init: list[str] | None = None, as_int: bool = False, as_bytes: bool = False) -> str:
             """Deterministically emit a bottom-up Lean proof term for a C guard AST node."""
             helpers_m = pb_m['expr_helpers']
             byte_lits_m = pb_m['byte_literals']
@@ -4403,6 +4869,12 @@ def _render_timed_lean_proof_file(
                     return f'(by dsimp only [cModule_{tag}]; simp; try decide)'
                 if k == 'rt_slice':
                     return f'(by dsimp only [cModule_{tag}]; simp only [byteSlice, List.length_take, List.length_drop]; omega)'
+                if k in ('pack8', 'pack16', 'pack32'):
+                    return f'(by dsimp only [cModule_{tag}]; simp only [valueOps_pack8_len, valueOps_pack16_len, valueOps_pack32_len]; omega)'
+                if k == 'ite':
+                    return f'(by dsimp only [cModule_{tag}]; {_sc_simp(sc_hyps)}simp only [apply_ite List.length, byteSlice, List.length_take, List.length_drop, List.length_append, List.length_cons, List.length_nil, valueOps_pack8_len, valueOps_pack16_len, valueOps_pack32_len, fsaPack8_len, fsaPack16_len, fsaPack32_len, argsToEnv, List.getElem?_cons_zero, List.getElem?_cons_succ]; first | omega | (split <;> omega))'
+                if k in ('rt_concat', 'rt_csum'):
+                    return f'(by dsimp only [cModule_{tag}]; simp only [List.flatten_cons, List.flatten_nil, List.length_append, List.length_cons, List.length_nil, byteSlice, List.length_take, List.length_drop, valueOps_pack8_len, valueOps_pack16_len, valueOps_pack32_len, fsaPack8_len, fsaPack16_len, fsaPack32_len, argsToEnv, List.getElem?_cons_zero, List.getElem?_cons_succ]; omega)'
                 if k == 'helper_call':
                     return _cap_pf(helpers_m[bx['callee']]['expr'], sc_hyps)
                 return f'(by dsimp only [cModule_{tag}]; {_sc_simp(sc_hyps)}omega)'
@@ -4433,7 +4905,7 @@ def _render_timed_lean_proof_file(
                     h_inner = helpers_m[ix['callee']]['expr']
                     if h_inner.get('kind') in ('fsa_rt_at', 'rt_at', 'bytes_len', 'int', 'trunc_u'):
                         return _i64_pf(h_inner, sc_hyps)
-                return f'(by unfold inI64 Int64Min Int64Max at *; {_sc_simp(sc_hyps)}first | omega | ((try simp only [fsaShr_truncU_div] at *); (try simp only [fsaTruncU_emod, Nat.shiftRight_eq_div_pow, Int.natCast_ediv, Int.ofNat_eq_natCast, show ((2 ^ 8 : Nat) : Int) = 256 by decide, show ((2 ^ 16 : Nat) : Int) = 65536 by decide, show ((2 ^ 24 : Nat) : Int) = 16777216 by decide] at *); (try unfold fsaShr at *); (try simp only [Nat.shiftRight_eq_div_pow, Int.natCast_ediv, Int.ofNat_eq_natCast, show ((2 ^ 8 : Nat) : Int) = 256 by decide, show ((2 ^ 16 : Nat) : Int) = 65536 by decide, show ((2 ^ 24 : Nat) : Int) = 16777216 by decide] at *); omega))'
+                return f'(by unfold inI64 Int64Min Int64Max at *; {_sc_simp(sc_hyps)}first | omega | ((try simp only [fsaShr_truncU_div] at *); (try simp only [fsaTruncU_emod, Nat.shiftRight_eq_div_pow, Int.natCast_ediv, Int.ofNat_eq_natCast, show ((2 ^ 8 : Nat) : Int) = 256 by decide, show ((2 ^ 16 : Nat) : Int) = 65536 by decide, show ((2 ^ 24 : Nat) : Int) = 16777216 by decide] at *); (try unfold fsaShr at *); (try simp only [Nat.shiftRight_eq_div_pow, Int.natCast_ediv, Int.ofNat_eq_natCast, show ((2 ^ 8 : Nat) : Int) = 256 by decide, show ((2 ^ 16 : Nat) : Int) = 65536 by decide, show ((2 ^ 24 : Nat) : Int) = 16777216 by decide] at *); first | omega | (repeat (first | omega | (have := fsa_byteAt_range _ _; omega) | (have := fsaTruncU_range 65536 _ (by decide); omega) | (have := fsaTruncU_range 256 _ (by decide); omega) | (have := fsaTruncU_range 4294967296 _ (by decide); omega)))))'
             def _b(x: dict[str, Any], sc_hyps: list[str]) -> str:
                 k = x['kind']
                 if k == 'bytes_empty':
@@ -4446,6 +4918,20 @@ def _render_timed_lean_proof_file(
                     return f'(evalExtB_evBytes_eq {x["slot"]})'
                 if k == 'rt_slice':
                     return f'(evalExtB_rtSlice_eq {_b(x["arg"], sc_hyps)} {_i(x["offset"], sc_hyps)} {_i(x["count"], sc_hyps)} {_cap_pf(x["arg"], sc_hyps)})'
+                if k == 'pack8':
+                    return f'(evalExtB_pack8_eq {_i(x["arg"], sc_hyps)})'
+                if k == 'pack16':
+                    return f'(evalExtB_pack16_eq {_i(x["arg"], sc_hyps)})'
+                if k == 'pack32':
+                    return f'(evalExtB_pack32_eq {_i(x["arg"], sc_hyps)})'
+                if k == 'ite':
+                    h1 = _fresh_sc(); h2 = _fresh_sc()
+                    return f'(evalExtB_iteB_sc {_p(x["cond"], sc_hyps)} (fun {h1} => {_b(x["then"], sc_hyps + [h1])}) (fun {h2} => {_b(x["else"], sc_hyps + [h2])}))'
+                if k == 'rt_concat':
+                    bl = 'evalExtBList_nil'
+                    for pt in reversed(x['parts']):
+                        bl = f'(evalExtBList_cons {_b(pt, sc_hyps)} {bl})'
+                    return f'(evalExtB_concatv_eq {bl} {_cap_pf(x, sc_hyps)})'
                 if k == 'helper_call':
                     return _b(helpers_m[x['callee']]['expr'], sc_hyps)
                 raise ValueError(f'Unsupported byte expr in guard term: {x}')
@@ -4534,18 +5020,30 @@ def _render_timed_lean_proof_file(
                     return f'(evalExtI_shl_eq {int(x["rhs"]["value"])} {_i(x["lhs"], sc_hyps)})'
                 if k == 'binop' and x['op'] == 'bit_or':
                     return f'(evalExtI_bitOr_eq {_i(x["lhs"], sc_hyps)} {_i(x["rhs"], sc_hyps)})'
+                if k == 'rt_csum':
+                    bl = 'evalExtBList_nil'
+                    for pt in reversed(x['parts']):
+                        bl = f'(evalExtBList_cons {_b(pt, sc_hyps)} {bl})'
+                    return f'(evalExtI_rtCsumv_eq {bl} {_cap_pf(x, sc_hyps)})'
                 if k == 'fsa_rt_csum':
                     return f'(evalExtI_rtCsum_eq {_b(x["arg"], sc_hyps)} {_cap_pf(x["arg"], sc_hyps)})'
+                def _i_seq(nd_: dict[str, Any], sh_: list[str]) -> str:
+                    if nd_['kind'] == 'state_var':
+                        return f'(by rw [← hsv_{nd_["slot"]}.1]; exact evalExtI_svar_eq {nd_["slot"]})'
+                    if nd_['kind'] == 'ev_i64' and krow_g is not None and int(nd_['slot']) < len(krow_g) and krow_g[int(nd_['slot'])] == 2:
+                        sl_ = int(nd_['slot'])
+                        return f'(show evalExtI _ _ _ _ FSA_OK (.evInt {int(nd_["slot"])}) = some (Int.ofNat (fields.sequences {int(nd_["slot"])}).val, FSA_OK) from by simp only [evalExtI, argsToEnv, List.getElem?_cons_zero, List.getElem?_cons_succ]; exact congrArg (fun x => some (x, FSA_OK)) (by simp only [hargs]))'
+                    return _i(nd_, sh_)
                 if k == 'fsa_seq_lt':
-                    return f'(evalExtI_seqLt_eq {_i(x["lhs"], sc_hyps)} {_i(x["rhs"], sc_hyps)})'
+                    return f'(evalExtI_seqLt_eq {_i_seq(x["lhs"], sc_hyps)} {_i_seq(x["rhs"], sc_hyps)})'
                 if k == 'fsa_seq_le':
-                    return f'(evalExtI_seqLe_eq {_i(x["lhs"], sc_hyps)} {_i(x["rhs"], sc_hyps)})'
+                    return f'(evalExtI_seqLe_eq {_i_seq(x["lhs"], sc_hyps)} {_i_seq(x["rhs"], sc_hyps)})'
                 if k == 'fsa_seq_comparable':
-                    return f'(evalExtI_seqComparable_eq {_i(x["lhs"], sc_hyps)} {_i(x["rhs"], sc_hyps)})'
+                    return f'(evalExtI_seqComparable_eq {_i_seq(x["lhs"], sc_hyps)} {_i_seq(x["rhs"], sc_hyps)})'
                 if k == 'fsa_seq_add':
-                    return f'(evalExtI_seqAdd_eq {_i(x["lhs"], sc_hyps)} {_i(x["rhs"], sc_hyps)})'
+                    return f'(evalExtI_seqAdd_eq {_i_seq(x["lhs"], sc_hyps)} {_i(x["rhs"], sc_hyps)})'
                 if k == 'fsa_seq_dist':
-                    return f'(evalExtI_seqDist_eq {_i(x["lhs"], sc_hyps)} {_i(x["rhs"], sc_hyps)})'
+                    return f'(evalExtI_seqDist_eq {_i_seq(x["lhs"], sc_hyps)} {_i_seq(x["rhs"], sc_hyps)})'
                 if k == 'ite':
                     h1 = _fresh_sc(); h2 = _fresh_sc()
                     return f'(evalExtI_ite_int_sc {_p(x["cond"], sc_hyps)} (fun {h1} => {_i(x["then"], sc_hyps + [h1])}) (fun {h2} => {_i(x["else"], sc_hyps + [h2])}))'
@@ -4581,6 +5079,18 @@ def _render_timed_lean_proof_file(
                         return f'(evalExtI_{op}_bool {_i(x["lhs"], sc_hyps)} {_i(x["rhs"], sc_hyps)})'
                 if k == 'slice_eq':
                     return f'(evalExtI_sliceEq_bool {_b(x["lhs"], sc_hyps)} {_b(x["rhs"], sc_hyps)})'
+                def _i_seq_p(nd_: dict[str, Any], sh_: list[str]) -> str:
+                    if nd_['kind'] == 'state_var':
+                        return f'(by rw [← hsv_{nd_["slot"]}.1]; exact evalExtI_svar_eq {nd_["slot"]})'
+                    if nd_['kind'] == 'ev_i64' and krow_g is not None and int(nd_['slot']) < len(krow_g) and krow_g[int(nd_['slot'])] == 2:
+                        return f'(show evalExtI _ _ _ _ FSA_OK (.evInt {int(nd_["slot"])}) = some (Int.ofNat (fields.sequences {int(nd_["slot"])}).val, FSA_OK) from by simp only [evalExtI, argsToEnv, List.getElem?_cons_zero, List.getElem?_cons_succ]; exact congrArg (fun x => some (x, FSA_OK)) (by simp only [hargs]))'
+                    return _i(nd_, sh_)
+                if k == 'fsa_seq_lt':
+                    return f'(evalExtI_seqLt_eq {_i_seq_p(x["lhs"], sc_hyps)} {_i_seq_p(x["rhs"], sc_hyps)})'
+                if k == 'fsa_seq_le':
+                    return f'(evalExtI_seqLe_eq {_i_seq_p(x["lhs"], sc_hyps)} {_i_seq_p(x["rhs"], sc_hyps)})'
+                if k == 'fsa_seq_comparable':
+                    return f'(evalExtI_seqComparable_eq {_i_seq_p(x["lhs"], sc_hyps)} {_i_seq_p(x["rhs"], sc_hyps)})'
                 if k == 'ite':
                     h1 = _fresh_sc(); h2 = _fresh_sc()
                     return f'(evalExtI_ite_bool_sc {_p(x["cond"], sc_hyps)} (fun {h1} => {_p(x["then"], sc_hyps + [h1])}) (fun {h2} => {_p(x["else"], sc_hyps + [h2])}))'
@@ -4591,9 +5101,14 @@ def _render_timed_lean_proof_file(
                         return f'(evalExtI_memo_bool {h["memo_slot"]} {inner})'
                     return inner
                 raise ValueError(f'Unsupported bool expr in guard term: {x}')
+            if as_bytes:
+                return (_b(e, list(sc_init or [])), _cap_pf(e, list(sc_init or [])))  # type: ignore[return-value]
             return _i(e, list(sc_init or [])) if as_int else _p(e, list(sc_init or []))
 
-        def _emit_guard_err_ex_term(e: dict[str, Any], krow_g: list[int] | None = None) -> str:
+        def _emit_guard_err_ex_term_b(e: dict[str, Any], krow_g: list[int] | None = None) -> str:
+            return _emit_guard_err_ex_term(e, krow_g=krow_g, as_bytes=True)
+
+        def _emit_guard_err_ex_term(e: dict[str, Any], krow_g: list[int] | None = None, as_bytes: bool = False) -> str:
             helpers_m = pb_m['expr_helpers']
             byte_cap_int = _macro_int(parsed_by_mode[mode]['build_config']['macros'], f'{parsed_by_mode[mode]["module_prefix"].upper()}_BYTE_CAP', int(pb_m.get('byte_cap', model.get('byte_cap', 64))))
             byte_lits_m = pb_m['byte_literals']
@@ -4604,6 +5119,15 @@ def _render_timed_lean_proof_file(
                 if k == 'bvar': return f'(evalExtB_bvar_err {x["slot"]})'
                 if k == 'ev_bytes': return f'(evalExtB_evBytes_err {x["slot"]})'
                 if k == 'rt_slice': return f'(evalExtB_rtSlice_err hne {_eb(x["arg"])} {_ei(x["offset"])} {_ei(x["count"])})'
+                if k == 'ite': return f'(evalExtB_iteB_err {_ei(x["cond"])} {_eb(x["then"])} {_eb(x["else"])})'
+                if k == 'pack8': return f'(Exists.elim {_ei(x["arg"])} (fun _ h => ⟨_, by unfold evalExtB; rw [h]⟩))'
+                if k == 'pack16': return f'(Exists.elim {_ei(x["arg"])} (fun _ h => ⟨_, by unfold evalExtB; rw [h]⟩))'
+                if k == 'pack32': return f'(Exists.elim {_ei(x["arg"])} (fun _ h => ⟨_, by unfold evalExtB; rw [h]⟩))'
+                if k == 'rt_concat':
+                    bl = 'evalExtBList_nil_err'
+                    for pt in reversed(x['parts']):
+                        bl = f'(evalExtBList_cons_err {_eb(pt)} {bl})'
+                    return f'(evalExtB_concatv_err hne {bl})'
                 if k == 'helper_call': return _eb(helpers_m[x['callee']]['expr'])
                 raise ValueError(f'Unsupported guard err byte expr: {x}')
             def _eb_bd(bx: dict[str, Any]) -> tuple[str, int]:
@@ -4617,6 +5141,14 @@ def _render_timed_lean_proof_file(
                     return (f'(evalExtB_err_bd_evBytes {sl} (hi := {byte_cap_int}) (by simp only [argsToEnv, List.getElem?_cons_zero, List.getElem?_cons_succ]; have := hargs; omega))', byte_cap_int)
                 if k == 'rt_slice':
                     return (f'(evalExtB_rtSlice_err_bd hne {_eb(bx["arg"])} {_ei(bx["offset"])} {_ei(bx["count"])})', byte_cap_int)
+                if k == 'ite':
+                    tt, thi = _eb_bd(bx['then'])
+                    ft, fhi = _eb_bd(bx['else'])
+                    mhi = max(thi, fhi)
+                    return (
+                        f'(by rcases {_ei(bx["cond"])} with ⟨vc, hcv⟩; unfold evalExtB; rw [hcv]; dsimp only [Option.bind, Bind.bind]; split; exact Exists.imp (fun _ h => ⟨h.1, by omega⟩) {tt}; exact Exists.imp (fun _ h => ⟨h.1, by omega⟩) {ft})',
+                        mhi,
+                    )
                 if k == 'helper_call':
                     return _eb_bd(helpers_m[bx['callee']]['expr'])
                 raise ValueError(f'Unsupported guard err_bd byte expr: {bx}')
@@ -4631,6 +5163,14 @@ def _render_timed_lean_proof_file(
                 if k == 'trunc_u':
                     mod_ = int(ix['modulus'])
                     return (f'(evalExtI_truncU_err_bd {mod_} (by decide) {_ei(ix["arg"])})', 0, mod_ - 1)
+                if k == 'binop' and ix['op'] == 'shr' and ix['rhs'].get('kind') == 'int':
+                    sh_v = int(ix['rhs']['value'])
+                    lt, llo, lhi = _ei_bd(ix['lhs'])
+                    return (
+                        f'(evalExtI_shr_err_bd (sh := {sh_v}) {lt} (by omega))',
+                        max(0, llo >> sh_v) if llo >= 0 else llo,
+                        lhi >> sh_v if lhi >= 0 else lhi,
+                    )
                 if k == 'bit_and':
                     rt, rlo, rhi = _ei_bd(ix['rhs'])
                     fn = 'evalExtI_bitAndU32_err_bd' if int(ix.get('width', 64)) == 32 else 'evalExtI_bitAndU64_err_bd'
@@ -4641,6 +5181,10 @@ def _render_timed_lean_proof_file(
                     return (f'(evalExtI_subE_err_bd {lt} {rt} (by (try dsimp only [cModule_{tag}]); unfold inI64 Int64Min Int64Max; decide) (by (try dsimp only [cModule_{tag}]); unfold inI64 Int64Min Int64Max; decide) (by (try dsimp only [cModule_{tag}]); unfold inI64 Int64Min Int64Max; decide))', llo - rhi, lhi - rlo)
                 if k in ('fsa_rt_at', 'rt_at'):
                     return (f'(evalExtI_rtAt_err_bd hne {_eb(ix["arg"])} {_ei(ix["offset"])})', 0, 255)
+                if k in ('fsa_rt_u16be', 'rt_u16be'):
+                    return (f'(evalExtI_rtU16be_err_bd hne {_eb(ix["arg"])} {_ei(ix["offset"])})', 0, 65535)
+                if k in ('fsa_rt_u32be', 'rt_u32be'):
+                    return (f'(evalExtI_rtU32be_err_bd hne {_eb(ix["arg"])} {_ei(ix["offset"])})', 0, 4294967295)
                 if k == 'binop' and ix['op'] == 'mul':
                     lt, llo, lhi = _ei_bd(ix['lhs'])
                     rt, rlo, rhi = _ei_bd(ix['rhs'])
@@ -4649,6 +5193,37 @@ def _render_timed_lean_proof_file(
                     lt, llo, lhi = _ei_bd(ix['lhs'])
                     rt, rlo, rhi = _ei_bd(ix['rhs'])
                     return (f'(evalExtI_addE_err_bd {lt} {rt} (by (try dsimp only [cModule_{tag}]); unfold inI64 Int64Min Int64Max; decide) (by (try dsimp only [cModule_{tag}]); unfold inI64 Int64Min Int64Max; decide) (by (try dsimp only [cModule_{tag}]); unfold inI64 Int64Min Int64Max; decide))', llo + rlo, lhi + rhi)
+                if k in ('fsa_seq_dist', 'fsa_seq_add'):
+                    fn_ = 'fsaSeqDist' if k == 'fsa_seq_dist' else 'fsaSeqAdd'
+                    return (
+                        f'(by rcases {_ei(ix["lhs"])} with ⟨vl, hl⟩; rcases {_ei(ix["rhs"])} with ⟨vr, hr⟩; refine ⟨{fn_} vl vr, by unfold evalExtI; rw [hl]; dsimp only [Option.bind, Bind.bind]; rw [hr]; rfl, by unfold {fn_}; omega, by unfold {fn_}; omega⟩)',
+                        0, 4294967295,
+                    )
+                if k in ('fsa_seq_lt', 'fsa_seq_le', 'fsa_seq_comparable'):
+                    fn_ = {'fsa_seq_lt': 'fsaSeqLt', 'fsa_seq_le': 'fsaSeqLe', 'fsa_seq_comparable': 'fsaSeqComparable'}[k]
+                    return (
+                        f'(by rcases {_ei(ix["lhs"])} with ⟨vl, hl⟩; rcases {_ei(ix["rhs"])} with ⟨vr, hr⟩; refine ⟨{fn_} vl vr, by unfold evalExtI; rw [hl]; dsimp only [Option.bind, Bind.bind]; rw [hr]; rfl, by unfold {fn_}; split <;> omega, by unfold {fn_}; split <;> omega⟩)',
+                        0, 1,
+                    )
+                if k == 'min':
+                    lt, llo, lhi = _ei_bd(ix['lhs'])
+                    rt, rlo, rhi = _ei_bd(ix['rhs'])
+                    return (
+                        f'(by rcases {lt} with ⟨vl, hl, hll, hlr⟩; rcases {rt} with ⟨vr, hr, hrl, hrr⟩; refine ⟨fsaMin vl vr, by unfold evalExtI; rw [hl]; dsimp only [Option.bind, Bind.bind]; rw [hr]; rfl, by unfold fsaMin; split <;> omega, by unfold fsaMin; split <;> omega⟩)',
+                        min(llo, rlo), min(lhi, rhi),
+                    )
+                if k == 'ite':
+                    tt, tlo, thi = _ei_bd(ix['then'])
+                    ft, flo, fhi = _ei_bd(ix['else'])
+                    if tlo == flo and thi == fhi:
+                        return (f'(evalExtI_iteE_err_bd {_ei(ix["cond"])} {tt} {ft})', tlo, thi)
+                    lo_m, hi_m = min(tlo, flo), max(thi, fhi)
+                    return (
+                        f'(evalExtI_iteE_err_bd {_ei(ix["cond"])} '
+                        f'(Exists.imp (fun _ h => ⟨h.1, by omega, by omega⟩) {tt}) '
+                        f'(Exists.imp (fun _ h => ⟨h.1, by omega, by omega⟩) {ft}))',
+                        lo_m, hi_m,
+                    )
                 if k == 'helper_call':
                     return _ei_bd(helpers_m[ix['callee']]['expr'])
                 raise ValueError(f'Unsupported guard err_bd int expr: {ix}')
@@ -4662,6 +5237,7 @@ def _render_timed_lean_proof_file(
                 if k == 'unary' and x['op'] == 'not': return f'(evalExtI_notE_err {_ei(x["arg"])})'
                 if k == 'rt_arith' and x['op'] == 'add': return f'(evalExtI_rtAdd_err_any hne {_ei(x["lhs"])} {_ei(x["rhs"])})'
                 if k == 'rt_arith' and x['op'] == 'sub': return f'(evalExtI_rtSub_err_any hne {_ei(x["lhs"])} {_ei(x["rhs"])})'
+                if k == 'rt_arith' and x['op'] == 'mul': return f'(evalExtI_rtMul_err hne {_ei(x["lhs"])} {_ei(x["rhs"])})'
                 if k == 'binop' and x['op'] == 'and': return f'(evalExtI_andE_err {_ei(x["lhs"])} {_ei(x["rhs"])})'
                 if k == 'binop' and x['op'] == 'or': return f'(evalExtI_orE_err {_ei(x["lhs"])} {_ei(x["rhs"])})'
                 if k == 'binop' and x['op'] in ('eq', 'ne', 'lt', 'le', 'gt', 'ge'):
@@ -4669,9 +5245,30 @@ def _render_timed_lean_proof_file(
                     return f'((evalExtI_cmp_err {_ei(x["lhs"])} {_ei(x["rhs"])}){proj})'
                 if k in ('fsa_rt_at', 'rt_at'):
                     return f'(Exists.imp (fun _ h => h.1) (evalExtI_rtAt_err_bd hne {_eb(x["arg"])} {_ei(x["offset"])}))'
+                if k in ('fsa_rt_u16be', 'rt_u16be'):
+                    return f'(Exists.imp (fun _ h => h.1) (evalExtI_rtU16be_err_bd hne {_eb(x["arg"])} {_ei(x["offset"])}))'
+                if k in ('fsa_rt_u32be', 'rt_u32be'):
+                    return f'(Exists.imp (fun _ h => h.1) (evalExtI_rtU32be_err_bd hne {_eb(x["arg"])} {_ei(x["offset"])}))'
+                if k == 'ite':
+                    return f'(evalExtI_iteE_err {_ei(x["cond"])} {_ei(x["then"])} {_ei(x["else"])})'
                 if k == 'binop' and x['op'] in ('sub', 'add', 'mul'):
                     bt, _, _ = _ei_bd(x)
                     return f'(Exists.imp (fun _ h => h.1) {bt})'
+                if k == 'rt_csum':
+                    bl = 'evalExtBList_nil_err'
+                    for pt in reversed(x['parts']):
+                        bl = f'(evalExtBList_cons_err {_eb(pt)} {bl})'
+                    return f'(evalExtI_rtCsumv_err hne {bl})'
+                if k == 'fsa_seq_add':
+                    return f'(evalExtI_seqAdd_err {_ei(x["lhs"])} {_ei(x["rhs"])})'
+                if k == 'fsa_seq_dist':
+                    return f'(evalExtI_seqDist_err {_ei(x["lhs"])} {_ei(x["rhs"])})'
+                if k == 'fsa_seq_lt':
+                    return f'(evalExtI_seqLt_err {_ei(x["lhs"])} {_ei(x["rhs"])})'
+                if k == 'fsa_seq_le':
+                    return f'(evalExtI_seqLe_err {_ei(x["lhs"])} {_ei(x["rhs"])})'
+                if k == 'fsa_seq_comparable':
+                    return f'(evalExtI_seqCmp_err {_ei(x["lhs"])} {_ei(x["rhs"])})'
                 if k == 'binop' and x['op'] == 'bit_or':
                     return f'(evalExtI_bitOr_err {_ei(x["lhs"])} {_ei(x["rhs"])})'
                 if k == 'bit_and':
@@ -4691,7 +5288,7 @@ def _render_timed_lean_proof_file(
                         return f'(evalExtI_memo_err {h["memo_slot"]} {inner})'
                     return inner
                 raise ValueError(f'Unsupported guard err int expr: {x}')
-            return _ei(e)
+            return _eb(e) if as_bytes else _ei(e)
 
         def _emit_guard_ok_or_ov_term(e: dict[str, Any], krow_g: list[int] | None = None) -> str:
             helpers_m = pb_m['expr_helpers']
@@ -4700,6 +5297,37 @@ def _render_timed_lean_proof_file(
                 nm = f'_hovsc_{_ov_sc[0]}'; _ov_sc[0] += 1; return nm
             def _err_i(x: dict[str, Any]) -> str:
                 return f'(fun _err hne => {_emit_guard_err_ex_term(x, krow_g=krow_g)})'
+            def _err_b(x: dict[str, Any]) -> str:
+                return f'(fun _err hne => {_emit_guard_err_ex_term_b(x, krow_g=krow_g)})'
+            def _ov_b(x: dict[str, Any], sc_hyps: list[str]) -> str:
+                if not _guard_may_overflow(x, helpers_m):
+                    bt_s, _ = _emit_guard_eval_term(x, krow_g, sc_hyps, as_bytes=True)  # type: ignore[misc]
+                    return f'(evalBOkOrOv_of_ok {bt_s})'
+                k = x['kind']
+                if k == 'helper_call':
+                    return _ov_b(helpers_m[x['callee']]['expr'], sc_hyps)
+                if k == 'rt_slice':
+                    cap_s = f'(by dsimp only [cModule_{tag}]; simp only [List.flatten_cons, List.flatten_nil, List.length_append, List.length_cons, List.length_nil, byteSlice, List.length_take, List.length_drop, valueOps_pack8_len, valueOps_pack16_len, valueOps_pack32_len, argsToEnv, List.getElem?_cons_zero, List.getElem?_cons_succ]; omega)'
+                    if not _guard_may_overflow(x['arg'], helpers_m):
+                        _, cap_s = _emit_guard_eval_term(x['arg'], krow_g, sc_hyps, as_bytes=True)  # type: ignore[misc]
+                    return f'(evalBOkOrOv_rtSlice {_ov_b(x["arg"], sc_hyps)} {cap_s} {_ov_i(x["offset"], sc_hyps)} {_ov_i(x["count"], sc_hyps)} {_err_i(x["offset"])} {_err_i(x["count"])})'
+                if k == 'pack8':
+                    return f'(evalBOkOrOv_pack8 {_ov_i(x["arg"], sc_hyps)})'
+                if k == 'pack16':
+                    return f'(evalBOkOrOv_pack16 {_ov_i(x["arg"], sc_hyps)})'
+                if k == 'pack32':
+                    return f'(evalBOkOrOv_pack32 {_ov_i(x["arg"], sc_hyps)})'
+                if k == 'rt_concat':
+                    bl = 'evalBListOkOrOv_nil'
+                    rest_nodes: list[Any] = []
+                    for pt in reversed(x['parts']):
+                        t = 'evalExtBList_nil_err'
+                        for rn in rest_nodes:
+                            t = f'(evalExtBList_cons_err {_emit_guard_err_ex_term_b(rn, krow_g=krow_g)} {t})'
+                        bl = f'(evalBListOkOrOv_cons {_ov_b(pt, sc_hyps)} {bl} (fun _err hne => {t}))'
+                        rest_nodes.insert(0, pt)
+                    return f'(evalBOkOrOv_concatv {bl} (by dsimp only [cModule_{tag}]; simp only [List.flatten_cons, List.flatten_nil, List.length_append, List.length_cons, List.length_nil, List.length_flatten, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, byteSlice, List.length_take, List.length_drop, valueOps_pack8_len, valueOps_pack16_len, valueOps_pack32_len, argsToEnv, List.getElem?_cons_zero, List.getElem?_cons_succ]; omega))'
+                raise ValueError(f'Unsupported ok_or_ov bytes expr: {x}')
             def _ov_i(x: dict[str, Any], sc_hyps: list[str]) -> str:
                 if not _guard_may_overflow(x, helpers_m):
                     # Reuse single-expr ok term via tiny wrapper
@@ -4709,6 +5337,98 @@ def _render_timed_lean_proof_file(
                     return f'(evalIOkOrOv_rtAdd {_ov_i(x["lhs"], sc_hyps)} {_ov_i(x["rhs"], sc_hyps)} {_err_i(x["rhs"])})'
                 if k == 'rt_arith' and x['op'] == 'sub':
                     return f'(evalIOkOrOv_rtSub {_ov_i(x["lhs"], sc_hyps)} {_ov_i(x["rhs"], sc_hyps)} {_err_i(x["rhs"])})'
+                if k == 'rt_arith' and x['op'] == 'mul':
+                    return f'(evalIOkOrOv_rtMul {_ov_i(x["lhs"], sc_hyps)} {_ov_i(x["rhs"], sc_hyps)} {_err_i(x["rhs"])})'
+                if k == 'ite':
+                    h1 = _fsc(); h2 = _fsc()
+                    return f'(evalIOkOrOv_ite_sc {_ov_p(x["cond"], sc_hyps)} (fun {h1} => {_ov_i(x["then"], sc_hyps + [h1])}) (fun {h2} => {_ov_i(x["else"], sc_hyps + [h2])}) {_err_i(x["then"])} {_err_i(x["else"])})'
+                if k == 'min':
+                    return f'(evalIOkOrOv_min {_ov_i(x["lhs"], sc_hyps)} {_ov_i(x["rhs"], sc_hyps)} {_err_i(x["rhs"])})'
+                if k == 'binop' and x['op'] == 'mul':
+                    def _ov_ub(nd: dict[str, Any]) -> int:
+                        nk = nd.get('kind', '')
+                        if nk == 'int': return int(nd['value'])
+                        if nk in ('fsa_rt_at', 'rt_at'): return 255
+                        if nk == 'trunc_u': return int(nd['modulus']) - 1
+                        if nk == 'binop' and nd.get('op') == 'shr' and nd['rhs'].get('kind') == 'int':
+                            return _ov_ub(nd['lhs']) >> int(nd['rhs']['value'])
+                        if nk == 'binop' and nd.get('op') == 'mul':
+                            return _ov_ub(nd['lhs']) * _ov_ub(nd['rhs'])
+                        if nk == 'helper_call': return _ov_ub(helpers_m[nd['callee']]['expr'])
+                        raise ValueError(f'No static nonneg ub for ok_or_ov mul operand: {nd}')
+                    def _ov_bd_pf(nd: dict[str, Any], ub: int) -> str:
+                        nk = nd.get('kind', '')
+                        if nk == 'int': return f'(by decide : 0 ≤ {int(nd["value"])} ∧ {int(nd["value"])} ≤ {ub})'
+                        if nk in ('fsa_rt_at', 'rt_at'): return '(by have := fsa_byteAt_range _ _; omega)'
+                        if nk == 'trunc_u': return f'(by have := fsaTruncU_range {int(nd["modulus"])} _ (by decide); omega)'
+                        if nk == 'binop' and nd.get('op') == 'shr' and nd['rhs'].get('kind') == 'int':
+                            return '(by unfold fsaShr; simp only [Nat.shiftRight_eq_div_pow]; have := fsaTruncU_range 65536 _ (by decide); omega)'
+                        if nk == 'helper_call': return _ov_bd_pf(helpers_m[nd['callee']]['expr'], ub)
+                        raise ValueError(f'No ok_bd for {nd}')
+                    def _ov_only_bd_pf(nd: dict[str, Any], ub: int) -> str:
+                        nk = nd.get('kind', '')
+                        if nk == 'int':
+                            return '(fun _ hv => by unfold evalExtI at hv; simp at hv)'
+                        if nk in ('fsa_rt_at', 'rt_at'):
+                            return '(fun _ hv => evalExtI_rtAt_ov_bd hv)'
+                        if nk == 'trunc_u':
+                            return '(fun _ hv => evalExtI_truncU_ov_bd (by decide) hv)'
+                        if nk == 'binop' and nd.get('op') == 'shr' and nd['rhs'].get('kind') == 'int':
+                            return f'(fun _ hv => by have ht := evalExtI_shrE_ov_bd {_ov_only_bd_pf(nd["lhs"], _ov_ub(nd["lhs"]))} hv; omega)'
+                        if nk == 'helper_call':
+                            return _ov_only_bd_pf(helpers_m[nd['callee']]['expr'], ub)
+                        raise ValueError(f'No ov_bd for {nd}')
+                    def _ov_err_bd_pf(nd: dict[str, Any], ub: int) -> str:
+                        nk = nd.get('kind', '')
+                        if nk == 'int':
+                            return f'(fun _ _ => by refine ⟨{int(nd["value"])}, by unfold evalExtI; rfl, by decide, by decide⟩)'
+                        if nk in ('fsa_rt_at', 'rt_at'):
+                            return f'(fun _err hne => evalExtI_rtAt_err_bd hne {_emit_guard_err_ex_term(nd["arg"], krow_g=krow_g, as_bytes=True)} {_emit_guard_err_ex_term(nd["offset"], krow_g=krow_g)})'
+                        if nk == 'helper_call': return _ov_err_bd_pf(helpers_m[nd['callee']]['expr'], ub)
+                        raise ValueError(f'No err_bd proof for ok_or_ov mul operand: {nd}')
+                    lhi_ = _ov_ub(x['lhs']); rhi_ = _ov_ub(x['rhs'])
+                    return (
+                        f'(evalIOkOrOv_mulE_bd (lhi := {lhi_}) (rhi := {rhi_}) '
+                        f'{_ov_i(x["lhs"], sc_hyps)} {_ov_i(x["rhs"], sc_hyps)} '
+                        f'{_ov_bd_pf(x["lhs"], lhi_)} {_ov_bd_pf(x["rhs"], rhi_)} '
+                        f'(by unfold inI64 Int64Min Int64Max; decide) (by unfold inI64 Int64Min Int64Max; decide) (by unfold inI64 Int64Min Int64Max; decide) '
+                        f'{_ov_only_bd_pf(x["lhs"], lhi_)} '
+                        f'{_ov_only_bd_pf(x["rhs"], rhi_)} '
+                        f'{_ov_err_bd_pf(x["rhs"], rhi_)})'
+                    )
+                if k == 'binop' and x['op'] == 'shr' and x['rhs'].get('kind') == 'int':
+                    return f'(evalIOkOrOv_shrE (sh := {int(x["rhs"]["value"])}) {_ov_i(x["lhs"], sc_hyps)})'
+                if k == 'trunc_u':
+                    return f'(evalIOkOrOv_truncU (mod := {int(x["modulus"])}) {_ov_i(x["arg"], sc_hyps)})'
+                if k in ('fsa_rt_at', 'rt_at'):
+                    cap_s = f'(by dsimp only [cModule_{tag}]; simp only [List.flatten_cons, List.flatten_nil, List.length_append, List.length_cons, List.length_nil, byteSlice, List.length_take, List.length_drop, valueOps_pack8_len, valueOps_pack16_len, valueOps_pack32_len, argsToEnv, List.getElem?_cons_zero, List.getElem?_cons_succ]; omega)'
+                    if not _guard_may_overflow(x['arg'], helpers_m):
+                        _, cap_s = _emit_guard_eval_term(x['arg'], krow_g, sc_hyps, as_bytes=True)  # type: ignore[misc]
+                    return f'(evalIOkOrOv_rtAt {_ov_b(x["arg"], sc_hyps)} {cap_s} {_ov_i(x["offset"], sc_hyps)} {_err_i(x["offset"])})'
+                if k == 'bytes_len':
+                    return f'(evalIOkOrOv_bytesLen {_ov_b(x["arg"], sc_hyps)})'
+                if k == 'rt_csum':
+                    def _ov_bl(parts: list[Any], sc_h: list[str]) -> str:
+                        bl = 'evalBListOkOrOv_nil'
+                        rest_nodes: list[Any] = []
+                        for pt in reversed(parts):
+                            def _err_bl(rns: list[Any]) -> str:
+                                t = 'evalExtBList_nil_err'
+                                for rn in reversed(rns):
+                                    t = f'(evalExtBList_cons_err {_emit_guard_err_ex_term_b(rn, krow_g=krow_g)} {t})'
+                                return f'(fun _err hne => {t})'
+                            bl = f'(evalBListOkOrOv_cons {_ov_b(pt, sc_h)} {bl} {_err_bl(list(rest_nodes))})'
+                            rest_nodes.insert(0, pt)
+                        return bl
+                    return f'(evalIOkOrOv_rtCsumv {_ov_bl(x["parts"], sc_hyps)} (by dsimp only [cModule_{tag}]; simp only [List.flatten_cons, List.flatten_nil, List.length_append, List.length_cons, List.length_nil, List.length_flatten, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, byteSlice, List.length_take, List.length_drop, valueOps_pack8_len, valueOps_pack16_len, valueOps_pack32_len, fsaPack8_len, fsaPack16_len, fsaPack32_len, argsToEnv, List.getElem?_cons_zero, List.getElem?_cons_succ]; omega))'
+                if k in ('fsa_rt_u16be', 'rt_u16be'):
+                    bx = x['arg']
+                    while bx.get('kind') == 'helper_call':
+                        bx = helpers_m[bx['callee']]['expr']
+                    if bx.get('kind') == 'rt_slice' and not _guard_may_overflow(bx['arg'], helpers_m) and not _guard_may_overflow(x['offset'], helpers_m):
+                        bt_s, cap_s = _emit_guard_eval_term(bx['arg'], krow_g, sc_hyps, as_bytes=True)  # type: ignore[misc]
+                        rd_s = _emit_guard_eval_term(x['offset'], krow_g, sc_hyps, as_int=True)
+                        return f'(evalIOkOrOv_rtU16be_rtSlice {bt_s} {cap_s} {_ov_i(bx["offset"], sc_hyps)} {_ov_i(bx["count"], sc_hyps)} {rd_s} (by unfold inI64 Int64Min Int64Max; decide) {_err_i(bx["count"])} {_err_i(x["offset"])})'
                 if k == 'helper_call':
                     h = helpers_m[x['callee']]
                     inner = _ov_i(h['expr'], sc_hyps)
@@ -4904,7 +5624,28 @@ def _render_timed_lean_proof_file(
                     return f'(c.svars {e["slot"]})'
                 if k == 'unary' and e['op'] == 'neg':
                     return f'(-({_render_ext_cert_op(e["arg"])}))'
-                if k == 'binop':
+                if k == 'ite':
+                    def _rc_b(be: dict[str, Any]) -> str:
+                        bk = be['kind']
+                        if bk == 'binop' and be['op'] in ('eq', 'ne', 'lt', 'le', 'gt', 'ge'):
+                            os_ = {'eq': '=', 'ne': '≠', 'lt': '<', 'le': '≤', 'gt': '>', 'ge': '≥'}[be['op']]
+                            return f'(({_render_ext_cert_op(be["lhs"])}) {os_} ({_render_ext_cert_op(be["rhs"])}))'
+                        if bk == 'binop' and be['op'] == 'and':
+                            return f'(({_rc_b(be["lhs"])}) ∧ ({_rc_b(be["rhs"])}))'
+                        if bk == 'binop' and be['op'] == 'or':
+                            return f'(({_rc_b(be["lhs"])}) ∨ ({_rc_b(be["rhs"])}))'
+                        if bk == 'unary' and be['op'] == 'not':
+                            return f'(¬({_rc_b(be["arg"])}))'
+                        return f'(({_render_ext_cert_op(be)}) ≠ 0)'
+                    return f'(if {_rc_b(e["cond"])} then ({_render_ext_cert_op(e["then"])}) else ({_render_ext_cert_op(e["else"])}))'
+                if k == 'trunc_u':
+                    return f'(fsaTruncU {int(e["modulus"])} ({_render_ext_cert_op(e["arg"])}))'
+                if k == 'bit_and':
+                    fn = 'fsaBitAndU32' if int(e.get('width', 64)) == 32 else 'fsaBitAndU64'
+                    return f'({fn} ({_render_ext_cert_op(e["lhs"])}) ({_render_ext_cert_op(e["rhs"])}))'
+                if k == 'binop' and e['op'] == 'shr' and e['rhs'].get('kind') == 'int':
+                    return f'(fsaShr ({_render_ext_cert_op(e["lhs"])}) {int(e["rhs"]["value"])})'
+                if k in ('binop', 'rt_arith'):
                     op_sym = {'add': '+', 'sub': '-', 'mul': '*'}.get(e['op'])
                     if op_sym is None:
                         raise ValueError(f'Unsupported cert op in ext_timed: {e}')
@@ -5640,9 +6381,31 @@ def _render_timed_lean_proof_file(
                         _walk_binv(inv.get('assert'))
                     return out_b
 
+                def _ir_beq_from_invs() -> dict[int, int]:
+                    out_eq: dict[int, int] = {}
+                    ir_to_c_b = {gi: ci for ci, gi in enumerate(bvar_ir_slots)}
+                    def _walk_beq(e: Any) -> None:
+                        if not isinstance(e, dict): return
+                        op = e.get('op')
+                        ai = e.get('args', [])
+                        if op == 'and':
+                            for a in ai: _walk_beq(a)
+                        elif op == 'eq' and len(ai) == 2 and isinstance(ai[0], dict) and ai[0].get('op') in ('len', 'bytes_len') and isinstance(ai[1], int):
+                            la = ai[0].get('args', [])
+                            if len(la) == 1 and isinstance(la[0], dict) and 'var' in la[0]:
+                                gi = var_to_ir_slot.get(la[0]['var'])
+                                if gi in ir_to_c_b:
+                                    out_eq[ir_to_c_b[gi]] = ai[1]
+                    for inv in model.get('invariants', []):
+                        _walk_beq(inv.get('assert'))
+                    return out_eq
+
                 inv_bl = _ir_blen_from_invs()
+                inv_beq = _ir_beq_from_invs()
                 cur_bl: dict[int, int] = dict(inv_bl)
                 cur_bhyps: dict[int, str] = {}
+                cur_beq: dict[int, int] = dict(inv_beq)
+                cur_beq_hyps: dict[int, str] = {}
                 for ci_b, cap_b in sorted(inv_bl.items()):
                     bn = f'_lhbl_0_{ci_b}'
                     lines.append(f'{p_ind}have {bn} : (({c_base}).bvars {ci_b}).length ≤ {cap_b} := by')
@@ -5650,6 +6413,13 @@ def _render_timed_lean_proof_file(
                     lines.append(f'{p_ind}  have _hbv_r := hbv_{ci_b}.1')
                     lines.append(f'{p_ind}  dsimp only [setExtActive]; rw [_hbv_r]; omega')
                     cur_bhyps[ci_b] = bn
+                for ci_b, eq_b in sorted(inv_beq.items()):
+                    bn = f'_lhbeq_0_{ci_b}'
+                    lines.append(f'{p_ind}have {bn} : (({c_base}).bvars {ci_b}).length = {eq_b} := by')
+                    lines.append(f'{p_ind}  have _hi_0 := ' + ('hinv_to_facts s hadm.valid' if hinv_extract_ok else 'hadm.valid'))
+                    lines.append(f'{p_ind}  have _hbv_r := hbv_{ci_b}.1')
+                    lines.append(f'{p_ind}  dsimp only [setExtActive]; rw [_hbv_r]; omega')
+                    cur_beq_hyps[ci_b] = bn
 
                 _ls_pfx = 'ls_bc_' if has_bc_r else 'ls_'
                 def _ls_goal_body(c_act_expr: str, ir_act_expr: str, c_st: str, s_st: str, env_st: str, em_st: str, iem_st: str) -> list[str]:
@@ -5680,7 +6450,7 @@ def _render_timed_lean_proof_file(
                 w_ind = p_ind + '  '
                 lines.append(f'{w_ind}have _h_em : emitsMatchIR ([] : List CEmit) ([] : List TypedMachine.Message) := emitsMatchIR_nil')
                 lines.append(f'{w_ind}have _h_now : ({s_base}).now = nowMs := by simp [cancelTimer]')
-                _gen_at = ' '.join(['hrel_0', '_h_em', '_h_now'] + list(cur_rhyps.values()) + list(cur_bhyps.values()))
+                _gen_at = ' '.join(['hrel_0', '_h_em', '_h_now'] + list(cur_rhyps.values()) + list(cur_bhyps.values()) + list(cur_beq_hyps.values()))
                 lines.append(f'{w_ind}generalize _hc_0 : ({c_base}) = c, _hs_0 : ({s_base}) = s, _hem_0 : ([] : List CEmit) = em, _hiem_0 : ([] : List TypedMachine.Message) = iem at {_gen_at} ⊢')
                 lines.append(f'{w_ind}clear _hc_0 _hs_0 _hem_0 _hiem_0 ' + ' '.join([f'hsv_{ci}' for ci in range(num_svars)] + [f'hbv_{ci}' for ci in range(num_bvars)] + [f'hsv_i64_{ci}' for ci, gi in enumerate(svar_ir_slots) if var_types[gi] == 'int'] + [f'hbv_len_{ci}' for ci in range(num_bvars)]))
                 lines.append(f'{w_ind}rename ExtTimedStateRelM c s => hrel')
@@ -5887,7 +6657,7 @@ def _render_timed_lean_proof_file(
                     t_lines.append(f'{t_ind}exact evalExtStmts_nil_ex rfl')
 
                 def _emit_ls_step_range(k_start: int, k_end: int, target_lines: list[str], s_ind: str, rc_hyp: str | None = None) -> None:
-                    nonlocal cur_rhyps, cur_bhyps
+                    nonlocal cur_rhyps, cur_bhyps, cur_beq_hyps
                     for k_st in range(k_start, k_end):
                         st_c = acts_ast[k_st]
                         _ir_rws_all = _ir_rws_for(k_st)
@@ -5932,14 +6702,20 @@ def _render_timed_lean_proof_file(
                                 nb = f'_lhbl_{k_st+1}_{ci_b}'
                                 target_lines.append(f'{s_ind}have {nb} : (_c\'.bvars {ci_b}).length ≤ {cur_bl[ci_b]} := by rw [_hob {ci_b}]; exact {old_bn}')
                                 next_bhyps[ci_b] = nb
+                            next_beq_hyps: dict[int, str] = {}
+                            for ci_b, old_bn in cur_beq_hyps.items():
+                                nb = f'_lhbeq_{k_st+1}_{ci_b}'
+                                target_lines.append(f'{s_ind}have {nb} : (_c\'.bvars {ci_b}).length = {cur_beq[ci_b]} := by rw [_hob {ci_b}]; exact {old_bn}')
+                                next_beq_hyps[ci_b] = nb
                             target_lines.append(f'{s_ind}have _h_now\' : _s\'.now = nowMs := _hnow\'.trans _h_now')
-                            old_clear = ['_hnow\'', 'c', 's', 'hrel', '_h_now', '_hst\'', '_hnm\'', '_hsv_eq', '_hos', '_hob', '_hoa', '_hod'] + list(cur_rhyps.values()) + list(cur_bhyps.values())
+                            old_clear = ['_hnow\'', 'c', 's', 'hrel', '_h_now', '_hst\'', '_hnm\'', '_hsv_eq', '_hos', '_hob', '_hoa', '_hod'] + list(cur_rhyps.values()) + list(cur_bhyps.values()) + list(cur_beq_hyps.values())
                             target_lines.append(f'{s_ind}clear ' + ' '.join(old_clear))
-                            _rv_in = ['_c\'', '_s\'', '_hrel\''] + list(next_rhyps.values()) + list(next_bhyps.values()) + ['_h_now\'']
-                            _rv_out = ['c', 's', 'hrel'] + list(next_rhyps.values()) + list(next_bhyps.values()) + ['_h_now']
+                            _rv_in = ['_c\'', '_s\'', '_hrel\''] + list(next_rhyps.values()) + list(next_bhyps.values()) + list(next_beq_hyps.values()) + ['_h_now\'']
+                            _rv_out = ['c', 's', 'hrel'] + list(next_rhyps.values()) + list(next_bhyps.values()) + list(next_beq_hyps.values()) + ['_h_now']
                             target_lines.append(f'{s_ind}revert {" ".join(_rv_in)}; intro {" ".join(_rv_out)}')
                             cur_rhyps = next_rhyps
                             cur_bhyps = next_bhyps
+                            cur_beq_hyps = next_beq_hyps
                         elif sk == 'assign_bvar':
                             sl = int(st_c['slot'])
                             ex = st_c['value']
@@ -5962,14 +6738,49 @@ def _render_timed_lean_proof_file(
                                 next_bhyps[ci_b] = nb
                             if sl in cur_bl and sl not in next_bhyps:
                                 del cur_bl[sl]
+                            def _calc_beq(node: dict[str, Any]) -> int | None:
+                                nk = node.get('kind')
+                                if nk == 'bvar':
+                                    return cur_beq.get(int(node['slot']))
+                                if nk == 'lit_bytes':
+                                    return int(node['len'])
+                                if nk == 'bytes_empty':
+                                    return 0
+                                if nk in ('pack8', 'pack16', 'pack32'):
+                                    return {'pack8': 1, 'pack16': 2, 'pack32': 4}[nk]
+                                if nk == 'rt_slice' and node['count'].get('kind') == 'int':
+                                    return int(node['count']['value'])
+                                if nk == 'ite':
+                                    lt = _calc_beq(node['then']); lf = _calc_beq(node['else'])
+                                    return lt if (lt is not None and lt == lf) else None
+                                return None
+                            _new_beq_sl = _calc_beq(ex) if sl in cur_beq else None
+                            _old_beq_sl_bn = cur_beq_hyps.get(sl)
+                            next_beq_hyps = {}
+                            for ci_b, old_bn in cur_beq_hyps.items():
+                                if ci_b == sl: continue
+                                nb = f'_lhbeq_{k_st+1}_{ci_b}'
+                                target_lines.append(f'{s_ind}have {nb} : (_c\'.bvars {ci_b}).length = {cur_beq[ci_b]} := by rw [_hob {ci_b} (by decide)]; exact {old_bn}')
+                                next_beq_hyps[ci_b] = nb
+                            if _new_beq_sl is not None and _old_beq_sl_bn is not None and _new_beq_sl == cur_beq[sl]:
+                                nb_sl = f'_lhbeq_{k_st+1}_{sl}'
+                                target_lines.append(f'{s_ind}have {nb_sl} : (_c\'.bvars {sl}).length = {_new_beq_sl} := by')
+                                target_lines.append(f'{s_ind}  rw [_hbl]; (try simp only [{val_eq_rws}, fsaPack8_len, fsaPack16_len, fsaPack32_len, valueOps_pack8_len, valueOps_pack16_len, valueOps_pack32_len, apply_ite List.length, byteSlice, List.length_take, List.length_drop, Int.ofNat_eq_natCast])')
+                                target_lines.append(f'{s_ind}  (try simp only [hargs])')
+                                target_lines.append(f'{s_ind}  (try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true\', decide_eq_true_eq, decide_eq_false_iff_not, ge_iff_le, ne_eq, Int.add_assoc, ite_one_zero_eq_zero, ite_one_zero_ne_zero, ite_zero_one_eq_zero])')
+                                target_lines.append(f'{s_ind}  repeat (first | exact {_old_beq_sl_bn} | omega | (split <;> (first | exact {_old_beq_sl_bn} | omega | ((try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true\', decide_eq_true_eq, decide_eq_false_iff_not, ge_iff_le, ne_eq, Int.add_assoc] at *); omega))))')
+                                next_beq_hyps[sl] = nb_sl
+                            elif sl in cur_beq and sl not in next_beq_hyps:
+                                del cur_beq[sl]
                             target_lines.append(f'{s_ind}have _h_now\' : _s\'.now = nowMs := _hnow\'.trans _h_now')
-                            old_clear = ['_hnow\'', 'c', 's', 'hrel', '_h_now', '_hst\'', '_hnm\'', '_hos', '_hob', '_hbl', '_hoa', '_hod'] + list(cur_rhyps.values()) + list(cur_bhyps.values())
+                            old_clear = ['_hnow\'', 'c', 's', 'hrel', '_h_now', '_hst\'', '_hnm\'', '_hos', '_hob', '_hbl', '_hoa', '_hod'] + list(cur_rhyps.values()) + list(cur_bhyps.values()) + list(cur_beq_hyps.values())
                             target_lines.append(f'{s_ind}clear ' + ' '.join(old_clear))
-                            _rv_in = ['_c\'', '_s\'', '_hrel\''] + list(next_rhyps.values()) + list(next_bhyps.values()) + ['_h_now\'']
-                            _rv_out = ['c', 's', 'hrel'] + list(next_rhyps.values()) + list(next_bhyps.values()) + ['_h_now']
+                            _rv_in = ['_c\'', '_s\'', '_hrel\''] + list(next_rhyps.values()) + list(next_bhyps.values()) + list(next_beq_hyps.values()) + ['_h_now\'']
+                            _rv_out = ['c', 's', 'hrel'] + list(next_rhyps.values()) + list(next_bhyps.values()) + list(next_beq_hyps.values()) + ['_h_now']
                             target_lines.append(f'{s_ind}revert {" ".join(_rv_in)}; intro {" ".join(_rv_out)}')
                             cur_rhyps = next_rhyps
                             cur_bhyps = next_bhyps
+                            cur_beq_hyps = next_beq_hyps
                         elif sk == 'if_append_bvar':
                             sl = int(st_c['slot'])
                             cond_ex = st_c['cond']
@@ -5999,14 +6810,23 @@ def _render_timed_lean_proof_file(
                                 next_bhyps[ci_b] = nb
                             if sl in cur_bl and sl not in next_bhyps:
                                 del cur_bl[sl]
+                            next_beq_hyps = {}
+                            for ci_b, old_bn in cur_beq_hyps.items():
+                                if ci_b == sl: continue
+                                nb = f'_lhbeq_{k_st+1}_{ci_b}'
+                                target_lines.append(f'{s_ind}have {nb} : (_c\'.bvars {ci_b}).length = {cur_beq[ci_b]} := by rw [_hob {ci_b} (by decide)]; exact {old_bn}')
+                                next_beq_hyps[ci_b] = nb
+                            if sl in cur_beq and sl not in next_beq_hyps:
+                                del cur_beq[sl]
                             target_lines.append(f'{s_ind}have _h_now\' : _s\'.now = nowMs := _hnow\'.trans _h_now')
-                            old_clear = ['_hnow\'', 'c', 's', 'hrel', '_h_now', '_hst\'', '_hnm\'', '_hos', '_hob', '_hbl', '_hoa', '_hod'] + list(cur_rhyps.values()) + list(cur_bhyps.values())
+                            old_clear = ['_hnow\'', 'c', 's', 'hrel', '_h_now', '_hst\'', '_hnm\'', '_hos', '_hob', '_hbl', '_hoa', '_hod'] + list(cur_rhyps.values()) + list(cur_bhyps.values()) + list(cur_beq_hyps.values())
                             target_lines.append(f'{s_ind}clear ' + ' '.join(old_clear))
-                            _rv_in = ['_c\'', '_s\'', '_hrel\''] + list(next_rhyps.values()) + list(next_bhyps.values()) + ['_h_now\'']
-                            _rv_out = ['c', 's', 'hrel'] + list(next_rhyps.values()) + list(next_bhyps.values()) + ['_h_now']
+                            _rv_in = ['_c\'', '_s\'', '_hrel\''] + list(next_rhyps.values()) + list(next_bhyps.values()) + list(next_beq_hyps.values()) + ['_h_now\'']
+                            _rv_out = ['c', 's', 'hrel'] + list(next_rhyps.values()) + list(next_bhyps.values()) + list(next_beq_hyps.values()) + ['_h_now']
                             target_lines.append(f'{s_ind}revert {" ".join(_rv_in)}; intro {" ".join(_rv_out)}')
                             cur_rhyps = next_rhyps
                             cur_bhyps = next_bhyps
+                            cur_beq_hyps = next_beq_hyps
                         elif sk == 'emit_block':
                             blk_env: dict[str, tuple[str, Any]] = {}
                             eh = _ls_extra_hyps()
@@ -6096,14 +6916,20 @@ def _render_timed_lean_proof_file(
                                 nb = f'_lhbl_{k_st+1}_{ci_b}'
                                 target_lines.append(f'{s_ind}have {nb} : (_c\'.bvars {ci_b}).length ≤ {cur_bl[ci_b]} := by rw [_hob {ci_b}]; exact {old_bn}')
                                 next_bhyps[ci_b] = nb
+                            next_beq_hyps = {}
+                            for ci_b, old_bn in cur_beq_hyps.items():
+                                nb = f'_lhbeq_{k_st+1}_{ci_b}'
+                                target_lines.append(f'{s_ind}have {nb} : (_c\'.bvars {ci_b}).length = {cur_beq[ci_b]} := by rw [_hob {ci_b}]; exact {old_bn}')
+                                next_beq_hyps[ci_b] = nb
                             target_lines.append(f'{s_ind}have _h_now\' : _s\'.now = nowMs := _hnow\'.trans _h_now')
-                            old_clear = ['_hnow\'', 'c', 's', 'hrel', '_h_now', '_hst\'', '_hnm\'', '_hos', '_hob'] + list(cur_rhyps.values()) + list(cur_bhyps.values())
+                            old_clear = ['_hnow\'', 'c', 's', 'hrel', '_h_now', '_hst\'', '_hnm\'', '_hos', '_hob'] + list(cur_rhyps.values()) + list(cur_bhyps.values()) + list(cur_beq_hyps.values())
                             target_lines.append(f'{s_ind}clear ' + ' '.join(old_clear))
-                            _rv_in = ['_c\'', '_s\'', '_hrel\''] + list(next_rhyps.values()) + list(next_bhyps.values()) + ['_h_now\'']
-                            _rv_out = ['c', 's', 'hrel'] + list(next_rhyps.values()) + list(next_bhyps.values()) + ['_h_now']
+                            _rv_in = ['_c\'', '_s\'', '_hrel\''] + list(next_rhyps.values()) + list(next_bhyps.values()) + list(next_beq_hyps.values()) + ['_h_now\'']
+                            _rv_out = ['c', 's', 'hrel'] + list(next_rhyps.values()) + list(next_bhyps.values()) + list(next_beq_hyps.values()) + ['_h_now']
                             target_lines.append(f'{s_ind}revert {" ".join(_rv_in)}; intro {" ".join(_rv_out)}')
                             cur_rhyps = next_rhyps
                             cur_bhyps = next_bhyps
+                            cur_beq_hyps = next_beq_hyps
 
                 def _c_stmt_count(st_node: dict[str, Any]) -> int:
                     if st_node['kind'] == 'emit_block':
@@ -6128,14 +6954,18 @@ def _render_timed_lean_proof_file(
                         _c_pos = _c_end
                         _in_r = [(ci, cur_sr[ci][0], cur_sr[ci][1], cur_rhyps[ci]) for ci in sorted(cur_rhyps)]
                         _in_b = [(bi, cur_bl[bi], cur_bhyps[bi]) for bi in sorted(cur_bhyps)]
+                        _in_beq = [(bi, cur_beq[bi], cur_beq_hyps[bi]) for bi in sorted(cur_beq_hyps)]
                         _in_r_names = [rn for _, _, _, rn in _in_r]
                         _in_b_names = [bn for _, _, bn in _in_b]
+                        _in_beq_names = [bn for _, _, bn in _in_beq]
                         _chk_body: list[str] = []
                         _emit_ls_step_range(_start_k, _end_k, _chk_body, '  ', rc_hyp=f'_hrc_{_ci_chk}')
                         _out_r = [(ci, cur_sr[ci][0], cur_sr[ci][1], cur_rhyps[ci]) for ci in sorted(cur_rhyps)]
                         _out_b = [(bi, cur_bl[bi], cur_bhyps[bi]) for bi in sorted(cur_bhyps)]
+                        _out_beq = [(bi, cur_beq[bi], cur_beq_hyps[bi]) for bi in sorted(cur_beq_hyps)]
                         _out_r_names = [rn for _, _, _, rn in _out_r]
                         _out_b_names = [bn for _, _, bn in _out_b]
+                        _out_beq_names = [bn for _, _, bn in _out_beq]
                         _cname = f'ls_{tag}_r{ri}_chk_{_ci_chk}'
                         _chk_decl: list[str] = [
                             f'private theorem {_cname} (nowMs : Int)',
@@ -6152,11 +6982,14 @@ def _render_timed_lean_proof_file(
                             _chk_decl.append(f'    ({rn} : {lo} ≤ c.svars {ci} ∧ c.svars {ci} ≤ {hi})')
                         for bi, cap, bn in _in_b:
                             _chk_decl.append(f'    ({bn} : (c.bvars {bi}).length ≤ {cap})')
+                        for bi, eq_n, bn in _in_beq:
+                            _chk_decl.append(f'    ({bn} : (c.bvars {bi}).length = {eq_n})')
                         _chk_decl.append(f'    (_h_now : s.now = nowMs)')
                         _chk_decl.append(f'    (P : CExtMachine → List CEmit → Snapshot → List TypedMachine.Message → Prop)')
                         _hcont_preds = (
                             [f'{lo} ≤ c\'.svars {ci} ∧ c\'.svars {ci} ≤ {hi}' for ci, lo, hi, _ in _out_r]
                             + [f'(c\'.bvars {bi}).length ≤ {cap}' for bi, cap, _ in _out_b]
+                            + [f'(c\'.bvars {bi}).length = {eq_n}' for bi, eq_n, _ in _out_beq]
                             + ['s\'.now = nowMs']
                         )
                         _chk_has_env_mut = any(acts_ast[_idx]['kind'] == 'emit_block' and acts_ast[_idx].get('locals') for _idx in range(_start_k, _end_k))
@@ -6187,7 +7020,7 @@ def _render_timed_lean_proof_file(
                         _chk_decl.append(f'  generalize _hri_{_ci_chk} : Approved.rule_{ri}.actions.drop {_end_k} = restIR at hcont ⊢')
                         _chk_decl.append(f'  simp only [cModule_{tag}, Approved.rule_{ri}, List.getD, List.getD_eq_getElem?_getD, List.getElem?_cons_zero, List.getElem?_cons_succ, Option.getD_some, List.drop_succ_cons, List.drop_zero, List.take_succ_cons, List.take_zero, List.cons_append, List.nil_append]')
                         _chk_decl.extend(_chk_body)
-                        _chk_decl.append(f'  exact hcont c s em iem {"_ " if _chk_has_env_mut else ""}hrel _h_em ' + ' '.join(_out_r_names + _out_b_names + ['_h_now']))
+                        _chk_decl.append(f'  exact hcont c s em iem {"_ " if _chk_has_env_mut else ""}hrel _h_em ' + ' '.join(_out_r_names + _out_b_names + _out_beq_names + ['_h_now']))
                         _chk_decl.append('')
                         lines[_rule_insert_pos:_rule_insert_pos] = _chk_decl
                         _rule_insert_pos += len(_chk_decl)
@@ -6199,29 +7032,35 @@ def _render_timed_lean_proof_file(
                             if _ev_arg_lits:
                                 _c_args.append('(by simp only [argsMatchesIR]; exact hargs)')
                         _c_args.extend([_nm_e for _nm_e, _ in _ev_rt_bds])
-                        _c_args.extend(['c', 's', 'em', 'iem', 'hrel', '_h_em', *_in_r_names, *_in_b_names, '_h_now', '_'])
-                        _next_intros = ' '.join(['c', 's', 'em', 'iem', *(['_env_out'] if _chk_has_env_mut else []), 'hrel', '_h_em', *_out_r_names, *_out_b_names, '_h_now'])
+                        _c_args.extend(['c', 's', 'em', 'iem', 'hrel', '_h_em', *_in_r_names, *_in_b_names, *_in_beq_names, '_h_now', '_'])
+                        _next_intros = ' '.join(['c', 's', 'em', 'iem', *(['_env_out'] if _chk_has_env_mut else []), 'hrel', '_h_em', *_out_r_names, *_out_b_names, *_out_beq_names, '_h_now'])
                         lines.append(f'{w_ind}refine {_cname} {" ".join(_c_args)} (fun {_next_intros} => ?_)')
                     lines.append(f'{w_ind}simp only [cModule_{tag}, Approved.rule_{ri}, List.getD, List.getD_eq_getElem?_getD, List.getElem?_cons_zero, List.getElem?_cons_succ, Option.getD_some, List.drop_succ_cons, List.drop_zero]')
 
                 # Base case (`[]`, `[]`)
                 lines.append(f'{w_ind}refine {_ls_pfx}done ⟨⟨rfl, hrel.2.1, hrel.2.2.1, hrel.2.2.2.1, hrel.2.2.2.2.1, hrel.2.2.2.2.2.1, hrel.2.2.2.2.2.2.1, hrel.2.2.2.2.2.2.2⟩, _h_em, _h_now, by')
                 lines.extend(_ls_unpack_str(w_ind + '  '))
-                _eh_f = (', ' + ', '.join(list(cur_rhyps.values()) + list(cur_bhyps.values()))) if (cur_rhyps or cur_bhyps) else ''
+                _eh_f = (', ' + ', '.join(list(cur_rhyps.values()) + list(cur_bhyps.values()) + list(cur_beq_hyps.values()))) if (cur_rhyps or cur_bhyps or cur_beq_hyps) else ''
                 _bl_defs = ' '.join(f'have _hfbl_{bi} : (s.values.buffers {bvar_ir_slots[bi]}).length ≤ {cur_bl[bi]} := hbv_{bi}.1 ▸ {bn};' for bi, bn in sorted(cur_bhyps.items()))
+                _beq_defs = ' '.join(f'have _hfbeq_{bi} : (s.values.buffers {bvar_ir_slots[bi]}).length = {cur_beq[bi]} := hbv_{bi}.1 ▸ {bn};' for bi, bn in sorted(cur_beq_hyps.items()))
                 _bc_defs = ' '.join(f'have _hfbc_{bi} : (s.values.buffers {bvar_ir_slots[bi]}).length ≤ {bvar_caps[bi]} := hbv_{bi}.1 ▸ hbv_{bi}.2;' for bi in range(num_bvars))
                 if hinv_extract_ok:
                     lines.append(f'{w_ind}  apply facts_to_hinv')
-                    _bdefs_line = f'{_bl_defs} {_bc_defs}'.strip()
+                    _bdefs_line = f'{_bl_defs} {_beq_defs} {_bc_defs}'.strip()
                     if _bdefs_line:
                         lines.append(f'{w_ind}  {_bdefs_line}')
                     lines.append(f'{w_ind}  simp only [Value, {val_eq_rws}]')
                     lines.append(f'{w_ind}  repeat\' (apply And.intro)')
-                    lines.append(f'{w_ind}  all_goals (first | ' + ' | '.join(f'exact _hfbl_{bi}' for bi in sorted(cur_bhyps)) + (' | ' if cur_bhyps else '') + ' | '.join(f'exact _hfbc_{ci}' for ci in range(num_bvars)) + ' | ' + ' | '.join(f'exact hbv_{ci}.2' for ci in range(num_bvars)) + f' | omega)')
+                    _all_b_alts = [f'exact _hfbl_{bi}' for bi in sorted(cur_bhyps)] + [f'exact _hfbeq_{bi}' for bi in sorted(cur_beq_hyps)] + [f'exact _hfbc_{ci}' for ci in range(num_bvars)] + [f'exact hbv_{ci}.2' for ci in range(num_bvars)]
+                    lines.append(f'{w_ind}  all_goals (first | ' + ' | '.join(_all_b_alts) + ' | omega)')
                 else:
-                    lines.append(f'{w_ind}  simp only [invariantsHold, Approved.model, {ri_inv_simp}List.all_cons, List.all_nil, Bool.and_eq_true, Bool.and_true, TypedMachine.eval, TypedMachine.context, TypedIR.eval, TypedIR.getValue, Value, ge_iff_le, decide_eq_true_eq, {val_eq_rws}{_eh_f}]')
+                    _bdefs_line = f'{_bl_defs} {_beq_defs} {_bc_defs}'.strip()
+                    if _bdefs_line:
+                        lines.append(f'{w_ind}  {_bdefs_line}')
+                    lines.append(f'{w_ind}  simp only [invariantsHold, Approved.model, {ri_inv_simp}List.all_cons, List.all_nil, Bool.and_eq_true, Bool.and_true, TypedMachine.eval, TypedMachine.context, TypedIR.eval, TypedIR.getValue, Value, equalValue_int_eq, equalValue_oct_eq, ge_iff_le, decide_eq_true_eq, {val_eq_rws}{_eh_f}]')
                     lines.append(f'{w_ind}  repeat\' (apply And.intro)')
-                    lines.append(f'{w_ind}  all_goals omega')
+                    _all_b_alts = [f'exact _hfbl_{bi}' for bi in sorted(cur_bhyps)] + [f'exact _hfbeq_{bi}' for bi in sorted(cur_beq_hyps)] + [f'exact _hfbc_{ci}' for ci in range(num_bvars)] + [f'exact hbv_{ci}.2' for ci in range(num_bvars)]
+                    lines.append(f'{w_ind}  all_goals (first | ' + ' | '.join(_all_b_alts) + ' | omega)')
                 lines.append(f'{w_ind}  ⟩')
                 # Finish rule_{ri}_refines_{tag}
                 if has_bc_r:
@@ -6260,6 +7099,27 @@ def _render_timed_lean_proof_file(
                 ):
                     _emit_lockstep_action_proof(p_ind)
                     return
+                def _compute_inv_sr_tail() -> dict[int, tuple[int, int]]:
+                    _out_r: dict[int, tuple[int, int]] = {}
+                    _lo_i64, _hi_i64 = -(1 << 63), (1 << 63) - 1
+                    _ir_to_c = {gi: ci for ci, gi in enumerate(svar_ir_slots)}
+                    def _w(e: Any) -> None:
+                        if not isinstance(e, dict): return
+                        op = e.get('op'); args_i = e.get('args', [])
+                        if op == 'and':
+                            for a in args_i: _w(a)
+                        elif op in ('ge', 'le') and len(args_i) == 2 and isinstance(args_i[0], dict) and 'var' in args_i[0] and isinstance(args_i[1], int):
+                            gi = var_to_ir_slot.get(args_i[0]['var'])
+                            if gi in _ir_to_c and var_types[gi] == 'int':
+                                ci = _ir_to_c[gi]
+                                lo, hi = _out_r.get(ci, (_lo_i64, _hi_i64))
+                                if op == 'ge': lo = max(lo, args_i[1])
+                                else: hi = min(hi, args_i[1])
+                                _out_r[ci] = (lo, hi)
+                    for _inv in model.get('invariants', []):
+                        _w(_inv.get('assert'))
+                    return {k: v for k, v in _out_r.items() if v[0] > _lo_i64 or v[1] < _hi_i64}
+                inv_sr_tail = _compute_inv_sr_tail()
                 # 1. Prove `hrel_b`
                 lines.append(f'{p_ind}have hrel_b : ExtTimedStateRelM {c_base} {s_base} := ' +
                              (f'rel_cancel_timer _ _ {firing_ti} (rel_set_now c s nowMs hrel hni64) (by decide)'
@@ -6294,10 +7154,11 @@ def _render_timed_lean_proof_file(
                 to_nat_lit_rws = ', '.join(f'show Int.toNat {n} = {n} from rfl' for n in sorted(set(bvar_caps + [0])))
                 if hinv_extract_ok:
                     lines.append(f'{p_ind}  apply facts_to_hinv')
-                    lines.append(f'{p_ind}  simp only [Approved.rule_{ri}, setValue, Value, {byte_slice_len_rws}, fsaSliceSub_len_le_count, List.length_take, List.length_drop, List.length_cons, List.length_nil, List.length_replicate, byteSlice, int_toNat_lit, Int.toNat_natCast, {to_nat_lit_rws}, Nat.reduceEqDiff, ↓reduceIte{val_eq_suffix}]')
+                    _bsl_p = (byte_slice_len_rws + ', ') if byte_slice_len_rws else ''
+                    lines.append(f'{p_ind}  simp only [Approved.rule_{ri}, setValue, Value, {_bsl_p}fsaSliceSub_len_le_count, List.length_take, List.length_drop, List.length_cons, List.length_nil, List.length_replicate, byteSlice, int_toNat_lit, Int.toNat_natCast, {to_nat_lit_rws}, Nat.reduceEqDiff, ↓reduceIte{val_eq_suffix}]')
                     lines.append(f'{p_ind}  try simp only [hargs]')
                     lines.append(f'{p_ind}  repeat\' (apply And.intro)')
-                    lines.append(f'{p_ind}  all_goals (revert hinv hg; simp only [Value, equalValue_int_eq, equalValue_oct_eq, fsaPack8_len, fsaPack16_len, fsaPack32_len, valueOps_pack8_len, valueOps_pack16_len, valueOps_pack32_len, apply_ite List.length, List.length_take, List.length_drop, List.length_cons, List.length_nil, List.length_replicate, decide_eq_true_any, decide_eq_false_any, decide_eq_true_eq, decide_eq_false_iff_not, ge_iff_le, Bool.and_eq_true, Bool.not_eq_true\', Int.ofNat_eq_natCast, Int.toNat_natCast, {to_nat_lit_rws}, and_assoc, and_imp]; intros; first | omega | (split <;> omega))')
+                    lines.append(f'{p_ind}  all_goals (revert hinv hg; simp only [Value, equalValue_int_eq, equalValue_oct_eq, fsaPack8_len, fsaPack16_len, fsaPack32_len, valueOps_pack8_len, valueOps_pack16_len, valueOps_pack32_len, apply_ite List.length, List.length_take, List.length_drop, List.length_cons, List.length_nil, List.length_replicate, decide_eq_true_any, decide_eq_false_any, decide_eq_true_eq, decide_eq_false_iff_not, ge_iff_le, Bool.and_eq_true, Bool.not_eq_true\', Int.ofNat_eq_natCast, Int.toNat_natCast, {to_nat_lit_rws}, and_assoc, and_imp]; intros; first | omega | (split <;> omega) | (simp only [ValueOps.seqDistance, ValueOps.seqAdd]; omega))')
                 else:
                     lines.append(f'{p_ind}  simp only [invariantsHold, Approved.model, Approved.rule_{ri}, {ri_inv_simp}List.all_cons, List.all_nil, Bool.and_eq_true, Bool.and_true, TypedMachine.eval, TypedMachine.context, eval_boolAnd, eval_boolOr, eval_boolNot, eval_implies, eval_intLe_as_ge]')
                     lines.append(f'{p_ind}  simp only [TypedIR.eval, TypedIR.getValue, Value, equalValue_int_eq, equalValue_oct_eq, byteSlice, List.length_take, List.length_drop, List.length_cons, List.length_nil, Int.ofNat_eq_natCast, Nat.reduceEqDiff, ↓reduceIte{val_eq_suffix}]')
@@ -6306,7 +7167,7 @@ def _render_timed_lean_proof_file(
                     lines.append(f'{p_ind}  repeat\' (apply And.intro)')
                     lines.append(f'{p_ind}  all_goals (try (first | rfl | decide | exact hinv.1 | exact hinv.2.1 | exact hinv.2.2.1 | exact hinv.2.2.2.1.1 | exact hinv.2.2.2.1.2 | exact hinv.2.2.2.2.1 | exact hinv.2.2.2.2.2))')
                     lines.append(f'{p_ind}  all_goals (try simp only [Value, {byte_slice_len_rws}, fsaSliceSub_len_le_count, List.length_take, List.length_drop, List.length_cons, List.length_nil, byteSlice, int_toNat_lit, Int.toNat_natCast, {to_nat_lit_rws}, decide_eq_true_eq, ge_iff_le])')
-                    lines.append(f'{p_ind}  all_goals (revert hinv hg; simp only [Value, equalValue_int_eq, equalValue_oct_eq, fsaPack8_len, fsaPack16_len, fsaPack32_len, valueOps_pack8_len, valueOps_pack16_len, valueOps_pack32_len, apply_ite List.length, List.length_take, List.length_drop, List.length_cons, List.length_nil, List.length_replicate, decide_eq_true_any, decide_eq_false_any, decide_eq_true_eq, decide_eq_false_iff_not, ge_iff_le, Bool.and_eq_true, Bool.not_eq_true\', Int.ofNat_eq_natCast, Int.toNat_natCast, {to_nat_lit_rws}, and_assoc, and_imp]; intros; first | omega | (split <;> omega))')
+                    lines.append(f'{p_ind}  all_goals (revert hinv hg; simp only [Value, equalValue_int_eq, equalValue_oct_eq, fsaPack8_len, fsaPack16_len, fsaPack32_len, valueOps_pack8_len, valueOps_pack16_len, valueOps_pack32_len, apply_ite List.length, List.length_take, List.length_drop, List.length_cons, List.length_nil, List.length_replicate, decide_eq_true_any, decide_eq_false_any, decide_eq_true_eq, decide_eq_false_iff_not, ge_iff_le, Bool.and_eq_true, Bool.not_eq_true\', Int.ofNat_eq_natCast, Int.toNat_natCast, {to_nat_lit_rws}, and_assoc, and_imp]; intros; first | omega | (split <;> omega) | (simp only [ValueOps.seqDistance, ValueOps.seqAdd]; omega))')
                 lines.append(f'{p_ind}have ht_ok := runRule_of_work_ok Approved.model {{ s with now := nowMs }} Approved.rule_{ri} {fields_expr} {ei} {firing_lean} _ _ hwk hinv_post')
 
                 # 3. Flatten action statements identically to `_TimedExtLowerer._emit_stmt_list`.
@@ -6590,6 +7451,26 @@ def _render_timed_lean_proof_file(
                         return _static_bytes_ub(h['expr'], sub_v, _depth + 1)
                     return byte_cap_int
 
+                def _mk_arg_cap_pf(arg_x: dict[str, Any], venv_in: dict[str, tuple[str, Any]], sc_hyps: list[str]) -> str:
+                    ak = arg_x.get('kind', '')
+                    if ak == 'var' and arg_x.get('name') in venv_in:
+                        kv, rv = venv_in[arg_x['name']]
+                        if kv == 'b' and rv[0] == 'inline':
+                            return _mk_arg_cap_pf(rv[1], rv[2], sc_hyps)
+                        if kv == 'b' and rv[0] == 'loc':
+                            lid_ = rv[1]
+                            if f'_hlen_lb_{lid_}' in len_hyps:
+                                return f'(by dsimp only [cModule_{tag}]; (try simp only [setLocInt, setLocBytes, Nat.reduceEqDiff, ↓reduceIte]); have := _hlen_lb_{lid_}; omega)'
+                    if ak in ('bytes_empty', 'lit_bytes'):
+                        return f'(by dsimp only [cModule_{tag}]; (try simp); try decide)'
+                    if ak in ('pack8', 'pack16', 'pack32'):
+                        return f'(by dsimp only [cModule_{tag}]; (try simp only [valueOps_pack8_len, valueOps_pack16_len, valueOps_pack32_len]); omega)'
+                    if ak == 'ev_bytes':
+                        return f'(by dsimp only [cModule_{tag}]; (try simp only [setLocInt, setLocBytes, argsToEnv, List.getElem?_cons_zero, List.getElem?_cons_succ]); omega)'
+                    if ak == 'bvar':
+                        return f'(by dsimp only [cModule_{tag}]; (try simp only [setExtSVar, setExtBVar, setExtActive, setExtTimer, setExtSVar_nowMs, setExtBVar_nowMs, setExtActive_nowMs, setExtTimer_nowMs, Nat.reduceEqDiff, ↓reduceIte]); omega)'
+                    return _mk_cap_pf(sc_hyps)
+
                 def _mk_cap_pf(sc_hyps: list[str], expand_eqs: bool = True, only_eqs: list[str] | None = None) -> str:
                     _use_eqs = only_eqs if only_eqs is not None else bind_eq_hyps
                     eqs = (', ' + ', '.join(_use_eqs)) if (expand_eqs and _use_eqs) else ''
@@ -6607,10 +7488,17 @@ def _render_timed_lean_proof_file(
                     )
                     if expand_eqs:
                         # Fast path first (never expands huge `_hlb_*` ASTs when tight `_hlen_tight_lb_*` suffices!)
+                        fast_len_simp = (
+                            f'List.length_flatten, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, '
+                            f'List.length_append, List.length_cons, List.length_nil, List.length_replicate, apply_ite List.length, '
+                            f'valueOps_pack8_len, valueOps_pack16_len, valueOps_pack32_len, fsaPack8_len, fsaPack16_len, fsaPack32_len, '
+                            f'byteSlice, List.length_take, List.length_drop, {to_nat_lit_rws}, int_toNat_lit, Int.toNat_natCast, Nat.sub_zero, Nat.zero_add, Nat.add_zero, Nat.reduceAdd'
+                        )
                         return (
                             f'(by (try dsimp only [cModule_{tag}]); '
                             f'first '
-                            f'| ((try simp only [{_base_env_rw}, List.getD_eq_getElem?_getD, Option.getD_some]); (try simp only [{len_simp}]); first | omega | (split <;> ((try simp only [{split_simp}]); omega)) | (revert hinv hg; simp only [Value, decide_eq_true_eq, decide_eq_false_iff_not, ge_iff_le, Bool.and_eq_true, Bool.not_eq_true\', Int.ofNat_eq_natCast, and_assoc, and_imp]; intros; first | omega | (split <;> ((try simp only [{split_simp}]); omega)))) '
+                            f'| ((try simp only [{_base_env_rw}, List.getD_eq_getElem?_getD, Option.getD_some]); (try simp only [{fast_len_simp}]); omega) '
+                            f'| ((try simp only [{_base_env_rw}, List.getD_eq_getElem?_getD, Option.getD_some]); (try simp only [{len_simp}, List.length_flatten, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil]); first | omega | (split <;> ((try simp only [{split_simp}]); omega)) | (revert hinv hg; simp only [Value, decide_eq_true_eq, decide_eq_false_iff_not, ge_iff_le, Bool.and_eq_true, Bool.not_eq_true\', Int.ofNat_eq_natCast, and_assoc, and_imp]; intros; first | omega | (split <;> ((try simp only [{split_simp}]); omega)))) '
                             f'| ((try simp only [{_base_env_rw}, List.getD_eq_getElem?_getD, Option.getD_some{eqs}]); (try simp only [{len_simp}]); first | omega | (split <;> ((try simp only [{split_simp}]); omega)) | decide | '
                             f'(revert hinv hg; simp only [Value, decide_eq_true_eq, decide_eq_false_iff_not, ge_iff_le, Bool.and_eq_true, Bool.not_eq_true\', Int.ofNat_eq_natCast, and_assoc, and_imp]; intros; first | omega | (split <;> ((try simp only [{split_simp}]); omega)))))'
                         )
@@ -6728,7 +7616,7 @@ def _render_timed_lean_proof_file(
                             return f'(evalExtB_locBytes_eq {ref_v[1]})'
                         return _b_ok(ref_v[1], ref_v[2], sc_hyps)
                     if k == 'rt_slice':
-                        return f'(evalExtB_rtSlice_eq {_b_ok(x["arg"], venv, sc_hyps)} {_i_ok(x["offset"], venv, sc_hyps)} {_i_ok(x["count"], venv, sc_hyps)} {_mk_cap_pf(sc_hyps)})'
+                        return f'(evalExtB_rtSlice_eq {_b_ok(x["arg"], venv, sc_hyps)} {_i_ok(x["offset"], venv, sc_hyps)} {_i_ok(x["count"], venv, sc_hyps)} {_mk_arg_cap_pf(x["arg"], venv, sc_hyps)})'
                     if k == 'rt_concat':
                         bl = 'evalExtBList_nil'
                         for p in reversed(x['parts']):
@@ -6778,12 +7666,12 @@ def _render_timed_lean_proof_file(
                     if k == 'bytes_len':
                         return f'(evalExtI_bytesLen_eq {_b_ok(x["arg"], venv, sc_hyps)})'
                     if k in ('fsa_rt_at', 'rt_at'):
-                        return f'(evalExtI_rtAt_eq {_b_ok(x["arg"], venv, sc_hyps)} {_i_ok(x["offset"], venv, sc_hyps)} {_mk_cap_pf(sc_hyps)})'
+                        return f'(evalExtI_rtAt_eq {_b_ok(x["arg"], venv, sc_hyps)} {_i_ok(x["offset"], venv, sc_hyps)} {_mk_arg_cap_pf(x["arg"], venv, sc_hyps)})'
                     if k in ('fsa_rt_u16be', 'rt_u16be'):
-                        return f'(evalExtI_rtU16be_eq {_b_ok(x["arg"], venv, sc_hyps)} {_i_ok(x["offset"], venv, sc_hyps)} {_mk_cap_pf(sc_hyps)} {_mk_i64_pf({"kind": "binop"}, sc_hyps)})'
+                        return f'(evalExtI_rtU16be_eq {_b_ok(x["arg"], venv, sc_hyps)} {_i_ok(x["offset"], venv, sc_hyps)} {_mk_arg_cap_pf(x["arg"], venv, sc_hyps)} {_mk_i64_pf({"kind": "binop"}, sc_hyps)})'
                     if k in ('fsa_rt_u32be', 'rt_u32be'):
                         i64p = _mk_i64_pf({'kind': 'binop'}, sc_hyps)
-                        return f'(evalExtI_rtU32be_eq {_b_ok(x["arg"], venv, sc_hyps)} {_i_ok(x["offset"], venv, sc_hyps)} {_mk_cap_pf(sc_hyps)} {i64p} {i64p} {i64p})'
+                        return f'(evalExtI_rtU32be_eq {_b_ok(x["arg"], venv, sc_hyps)} {_i_ok(x["offset"], venv, sc_hyps)} {_mk_arg_cap_pf(x["arg"], venv, sc_hyps)} {i64p} {i64p} {i64p})'
                     if k == 'rt_arith':
                         op = x['op']
                         cert = bool(x.get('certified'))
@@ -6839,16 +7727,25 @@ def _render_timed_lean_proof_file(
                         return f'(evalExtI_rtCsumv_eq {bl} {_mk_cap_pf(sc_hyps)})'
                     if k == 'fsa_rt_csum':
                         return f'(evalExtI_rtCsum_eq {_b_ok(x["arg"], venv, sc_hyps)} {_mk_cap_pf(sc_hyps)})'
+                    if k == 'slice_eq':
+                        return f'(evalExtI_sliceEq_bool {_b_ok(x["lhs"], venv, sc_hyps)} {_b_ok(x["rhs"], venv, sc_hyps)})'
+                    def _i_seq_ok(nd_: dict[str, Any]) -> str:
+                        if nd_['kind'] == 'state_var':
+                            _eqs_seq = (', ' + ', '.join(bind_eq_hyps)) if bind_eq_hyps else ''
+                            return f'(by simp only [evalExtI, {_base_env_rw}{_eqs_seq}, hsv_{nd_["slot"]}.1]; rfl)'
+                        if nd_['kind'] == 'ev_i64' and not is_tmr and int(nd_['slot']) < len(ev_kinds[ei]) and ev_kinds[ei][int(nd_['slot'])] == 2:
+                            return f'(show evalExtI _ _ _ _ FSA_OK (.evInt {int(nd_["slot"])}) = some (Int.ofNat (fields.sequences {int(nd_["slot"])}).val, FSA_OK) from by simp only [evalExtI, {_base_env_rw}]; exact congrArg (fun x => some (x, FSA_OK)) (by simp only [hargs]))'
+                        return _i_ok(nd_, venv, sc_hyps)
                     if k == 'fsa_seq_add':
-                        return f'(evalExtI_seqAdd_eq {_i_ok(x["lhs"], venv, sc_hyps)} {_i_ok(x["rhs"], venv, sc_hyps)})'
+                        return f'(evalExtI_seqAdd_eq {_i_seq_ok(x["lhs"])} {_i_ok(x["rhs"], venv, sc_hyps)})'
                     if k == 'fsa_seq_dist':
-                        return f'(evalExtI_seqDist_eq {_i_ok(x["lhs"], venv, sc_hyps)} {_i_ok(x["rhs"], venv, sc_hyps)})'
+                        return f'(evalExtI_seqDist_eq {_i_seq_ok(x["lhs"])} {_i_seq_ok(x["rhs"])})'
                     if k == 'fsa_seq_lt':
-                        return f'(evalExtI_seqLt_eq {_i_ok(x["lhs"], venv, sc_hyps)} {_i_ok(x["rhs"], venv, sc_hyps)})'
+                        return f'(evalExtI_seqLt_eq {_i_seq_ok(x["lhs"])} {_i_seq_ok(x["rhs"])})'
                     if k == 'fsa_seq_le':
-                        return f'(evalExtI_seqLe_eq {_i_ok(x["lhs"], venv, sc_hyps)} {_i_ok(x["rhs"], venv, sc_hyps)})'
+                        return f'(evalExtI_seqLe_eq {_i_seq_ok(x["lhs"])} {_i_seq_ok(x["rhs"])})'
                     if k == 'fsa_seq_comparable':
-                        return f'(evalExtI_seqComparable_eq {_i_ok(x["lhs"], venv, sc_hyps)} {_i_ok(x["rhs"], venv, sc_hyps)})'
+                        return f'(evalExtI_seqComparable_eq {_i_seq_ok(x["lhs"])} {_i_seq_ok(x["rhs"])})'
                     if k == 'ite':
                         h1 = _fsc(); h2 = _fsc()
                         return f'(evalExtI_ite_int_sc {_p_ok(x["cond"], venv, sc_hyps)} (fun {h1} => {_i_ok(x["then"], venv, sc_hyps + [h1])}) (fun {h2} => {_i_ok(x["else"], venv, sc_hyps + [h2])}))'
@@ -6966,7 +7863,13 @@ def _render_timed_lean_proof_file(
                             return f'(evalExtI_rt{cap_op}_err _hov_ne {la} {rb})'
                         if tag == 'strict':
                             return f'(evalExtI_rt{cap_op}Cert_strict_err rfl _hov_ne {la} {rb})'
-                        raise ValueError(f'Unexpected certified arith in fast overflow tail: {x}')
+                        lt, llo, lhi = _i_err_bd(x['lhs'], venv)
+                        rt, rlo, rhi = _i_err_bd(x['rhs'], venv)
+                        if op == 'add':
+                            return f'(Exists.imp (fun _ h => h.1) (evalExtI_rtAddCert_fast_err_bd rfl {lt} {rt} (by unfold inI64 Int64Min Int64Max; decide) (by unfold inI64 Int64Min Int64Max; decide) (by unfold inI64 Int64Min Int64Max; decide)))'
+                        if op == 'sub':
+                            return f'(Exists.imp (fun _ h => h.1) (evalExtI_rtSubCert_fast_err_bd rfl {lt} {rt} (by unfold inI64 Int64Min Int64Max; decide) (by unfold inI64 Int64Min Int64Max; decide) (by unfold inI64 Int64Min Int64Max; decide)))'
+                        return f'(Exists.imp (fun _ h => h.1) (evalExtI_rtMulCert_fast_err_bd_nn rfl {lt} {rt} (by decide) (by decide) (by unfold Int64Max; decide) (by unfold Int64Max; decide) (by unfold Int64Max; decide)))'
                     if k == 'min': return f'(evalExtI_min_err {_i_err(x["lhs"], venv)} {_i_err(x["rhs"], venv)})'
                     if k == 'ite': return f'(evalExtI_iteE_err {_i_err(x["cond"], venv)} {_i_err(x["then"], venv)} {_i_err(x["else"], venv)})'
                     if k == 'unary' and x['op'] == 'not': return f'(evalExtI_notE_err {_i_err(x["arg"], venv)})'
@@ -7070,6 +7973,13 @@ def _render_timed_lean_proof_file(
                     if k == 'int':
                         v = int(x['value'])
                         return (f'(evalExtI_lit_err_bd {_lint(v)})', v, v)
+                    if k == 'state_var':
+                        sl_ = int(x['slot'])
+                        if sl_ in inv_sr_tail and sl_ not in _tail_clobbered_svars:
+                            lo_, hi_ = inv_sr_tail[sl_]
+                            _bd_p = f'(by (try simp only [{_base_env_rw}, hsv_{sl_}.1]); first | omega | (revert hinv; simp only [Value, decide_eq_true_any, decide_eq_true_eq, ge_iff_le, Bool.and_eq_true, and_assoc, and_imp]; intros; omega))'
+                            return (f'(evalExtI_svar_err_bd {sl_} (lo := {lo_}) (hi := {hi_}) {_bd_p})', lo_, hi_)
+                        raise ValueError(f'No proven range in overflow tail for state_var {sl_}')
                     if k == 'bytes_len':
                         bt, hi = _b_err_bd(x['arg'], venv)
                         return (f'(evalExtI_bytesLen_err_bd {bt})', 0, hi)
@@ -7103,6 +8013,16 @@ def _render_timed_lean_proof_file(
                         lt, llo, lhi = _i_err_bd(x['lhs'], venv)
                         rt, rlo, rhi = _i_err_bd(x['rhs'], venv)
                         return (f'(evalExtI_mulE_err_bd_nn {lt} {rt} (by decide) (by decide) (by unfold Int64Max; decide) (by unfold Int64Max; decide) (by unfold Int64Max; decide))', 0, lhi * rhi)
+                    if k == 'rt_arith' and bool(x.get('certified')) and tag != 'strict':
+                        op = x['op']
+                        lt, llo, lhi = _i_err_bd(x['lhs'], venv)
+                        rt, rlo, rhi = _i_err_bd(x['rhs'], venv)
+                        if op == 'add':
+                            return (f'(evalExtI_rtAddCert_fast_err_bd rfl {lt} {rt} (by unfold inI64 Int64Min Int64Max; decide) (by unfold inI64 Int64Min Int64Max; decide) (by unfold inI64 Int64Min Int64Max; decide))', llo + rlo, lhi + rhi)
+                        if op == 'sub':
+                            return (f'(evalExtI_rtSubCert_fast_err_bd rfl {lt} {rt} (by unfold inI64 Int64Min Int64Max; decide) (by unfold inI64 Int64Min Int64Max; decide) (by unfold inI64 Int64Min Int64Max; decide))', llo - rhi, lhi - rlo)
+                        if op == 'mul':
+                            return (f'(evalExtI_rtMulCert_fast_err_bd_nn rfl {lt} {rt} (by decide) (by decide) (by unfold Int64Max; decide) (by unfold Int64Max; decide) (by unfold Int64Max; decide))', 0, lhi * rhi)
                     if k == 'helper_call':
                         h = helpers_m[x['callee']]
                         sub_v = dict(venv)
@@ -7206,7 +8126,9 @@ def _render_timed_lean_proof_file(
                             _walk_e(st_u[2], st_u[4])
                     return used
 
+                _tail_clobbered_svars: set[int] = set()
                 def _emit_err_tail(idx_start: int, t_ind: str, ok_hyps: list[str] | None = None) -> None:
+                    _tail_clobbered_svars.clear()
                     lines.append(f'{t_ind}have _hov_ne : FSA_ERR_OVERFLOW ≠ FSA_OK := by decide')
                     for k_s in range(idx_start, len(flat_stmts)):
                         st = flat_stmts[k_s]
@@ -7221,6 +8143,7 @@ def _render_timed_lean_proof_file(
                             lines.append(f'{t_ind}refine evalExtStmts_armTimer_err_ex _hov_ne {_i_err(st[2], st[3])} ?_')
                         elif sk == 'assign_svar':
                             lines.append(f'{t_ind}refine evalExtStmts_assignSVar_err_ex {_i_err(st[2], st[3])} (fun _ => ?_)')
+                            _tail_clobbered_svars.add(int(st[1]))
                         elif sk == 'assign_bvar':
                             lines.append(f'{t_ind}refine evalExtStmts_assignBVar_err_ex _hov_ne {_b_err(st[2], st[3])} (fun _ => ?_)')
                         elif sk == 'append_bvar':
@@ -7312,10 +8235,10 @@ def _render_timed_lean_proof_file(
                         lines.append(f'{w_ind}  refine ⟨rfl, rfl, hni64, ?_, ?_, {_tmr_proj_pf("2.2.2.2.2.1")}, {_tmr_proj_pf("2.2.2.2.2.2.1")}, {_tmr_proj_pf("2.2.2.2.2.2.2")}⟩')
                         _rng_loc = f'at {" ".join(rng_hyps)} ⊢' if rng_hyps else ''
                         _sv_br_s = ''.join(dict.fromkeys(sv_br_facts))
-                        lines.append(f'{w_ind}  · (try (repeat\' (apply And.intro))); all_goals (try dsimp only); all_goals (first | rfl | ' + ' | '.join(rel_leaves) + f' | ((try simp only [inI64, Int64Min, Int64Max] at *); (try simp only [Nat.reduceEqDiff, Int.reduceEq, eq_self, ↓reduceIte, Int.reduceAdd, Int.reduceSub, or_true, true_or{eqs_s}{", " + val_eq_rws if val_eq_rws else ""}] {_rng_loc}); (try simp only [Nat.reduceEqDiff, Int.reduceEq, eq_self, ↓reduceIte, Int.reduceAdd, Int.reduceSub, or_true, true_or{eqs_s}{", " + val_eq_rws if val_eq_rws else ""}]); (try simp only [fsaBitAndU32_255_trunc_eq_byteAt3, fsaBitAndU32_255_shr8_trunc_eq_byteAt2, fsaBitAndU32_255_shr16_trunc_eq_byteAt1, fsaBitAndU32_255_shr24_trunc_eq_byteAt0]); (try simp only [byteAt_pack8_0, byteAt_pack16_0, byteAt_pack16_1, byteAt_pack32_0, byteAt_pack32_1, byteAt_pack32_2, byteAt_pack32_3]); {_sv_br_s}first | rfl | trivial | decide | exact Or.inl trivial | exact Or.inr trivial | exact Or.inl rfl | exact Or.inr rfl | exact Or.inl (by omega) | exact Or.inr (by omega) | exact ⟨by omega, by omega⟩ | (exact Int.le_trans (by decide) (ValueOps.checksum_range _).1) | (exact Int.le_trans (ValueOps.checksum_range _).2 (by decide)) | (exact ⟨Int.le_trans (by decide) (ValueOps.checksum_range _).1, Int.le_trans (ValueOps.checksum_range _).2 (by decide)⟩) | omega | grind | ((try simp only [u32be_range, u16be_range]); first | omega | (constructor <;> omega)) | (constructor <;> (first | omega | (repeat (first | omega | (have := u32be_range _ _; omega) | (have := u16be_range _ _; omega) | (have := fsa_byteAt_range _ _; omega))))) | (repeat (first | rfl | omega | (split <;> omega)))) | (simp; try omega) | assumption)')
+                        lines.append(f'{w_ind}  · (try (repeat\' (apply And.intro))); all_goals (try dsimp only); all_goals (first | rfl | ' + ' | '.join(rel_leaves) + f' | (simp only [inI64, Int64Min, Int64Max, Nat.reduceEqDiff, Int.reduceEq, eq_self, ↓reduceIte, Int.reduceAdd, Int.reduceSub] at *; omega) | ((try simp only [inI64, Int64Min, Int64Max] at *); (try simp only [Nat.reduceEqDiff, Int.reduceEq, eq_self, ↓reduceIte, Int.reduceAdd, Int.reduceSub, or_true, true_or{eqs_s}{", " + val_eq_rws if val_eq_rws else ""}] {_rng_loc}); (try simp only [Nat.reduceEqDiff, Int.reduceEq, eq_self, ↓reduceIte, Int.reduceAdd, Int.reduceSub, or_true, true_or{eqs_s}{", " + val_eq_rws if val_eq_rws else ""}]); (try simp only [fsaBitAndU32_255_trunc_eq_byteAt3, fsaBitAndU32_255_shr8_trunc_eq_byteAt2, fsaBitAndU32_255_shr16_trunc_eq_byteAt1, fsaBitAndU32_255_shr24_trunc_eq_byteAt0]); (try simp only [byteAt_pack8_0, byteAt_pack16_0, byteAt_pack16_1, byteAt_pack32_0, byteAt_pack32_1, byteAt_pack32_2, byteAt_pack32_3, fsaTruncU_seq32]); {_sv_br_s}first | rfl | trivial | decide | exact Or.inl trivial | exact Or.inr trivial | exact Or.inl rfl | exact Or.inr rfl | exact Or.inl (by omega) | exact Or.inr (by omega) | exact ⟨by omega, by omega⟩ | (exact Int.le_trans (by decide) (ValueOps.checksum_range _).1) | (exact Int.le_trans (ValueOps.checksum_range _).2 (by decide)) | (exact ⟨Int.le_trans (by decide) (ValueOps.checksum_range _).1, Int.le_trans (ValueOps.checksum_range _).2 (by decide)⟩) | (with_reducible apply seqAdd_nonneg) | (with_reducible apply seqAdd_lt_mod) | (with_reducible apply seqDistance_ge_i64) | (with_reducible apply seqDistance_le_i64) | omega | ((try simp only [u32be_range, u16be_range]); first | omega | (constructor <;> omega)) | (constructor <;> (first | omega | ((repeat (first | omega | (have := u32be_range _ _; omega) | (have := u16be_range _ _; omega) | (have := fsa_byteAt_range _ _; omega))); done))) | ((repeat (first | rfl | omega | (split <;> omega))); done) | grind) | (simp; try omega) | assumption)')
                         _sv_bv_rws = ', '.join([f'hsv_{ci}.1' for ci in range(num_svars)] + [f'hbv_{ci}.1' for ci in range(num_bvars)])
                         _sv_bv_suf = (', ' + _sv_bv_rws) if _sv_bv_rws else ''
-                        lines.append(f'{w_ind}  · (try (repeat\' (apply And.intro))); all_goals (try dsimp only); all_goals (first | rfl | ' + ' | '.join(rel_leaves) + f' | ((try simp only [equalValue_int_eq, equalValue_oct_eq, int_beq_eq_decide, ge_iff_le, decide_eq_true_eq, decide_eq_false_iff_not, eq_self, Nat.reduceEqDiff, Int.reduceEq, ↓reduceIte{eqs_s}{_sv_bv_suf}{", " + val_eq_rws if val_eq_rws else ""}]); (try simp only [fsaBitAndU32_255_trunc_eq_byteAt3, fsaBitAndU32_255_shr8_trunc_eq_byteAt2, fsaBitAndU32_255_shr16_trunc_eq_byteAt1, fsaBitAndU32_255_shr24_trunc_eq_byteAt0]); (try simp only [List.flatten_cons, List.flatten_nil, List.cons_append, List.nil_append, List.append_nil, List.append_assoc, eq_self, Nat.reduceEqDiff, Int.reduceEq, ↓reduceIte]); first | rfl | omega | ((try simp only [ValueOps.pack8, ValueOps.pack16, ValueOps.pack32, fsaPack8_len, fsaPack16_len, fsaPack32_len, byteAt_pack8_0, byteAt_pack16_0, byteAt_pack16_1, byteAt_pack32_0, byteAt_pack32_1, byteAt_pack32_2, byteAt_pack32_3, List.flatten_cons, List.flatten_nil, List.length_append, List.length_cons, List.length_nil, apply_ite List.length, {byte_slice_len_rws}, fsaSliceSub_len_le_count, byteSlice, List.length_take, List.length_drop, {to_nat_lit_rws}, Nat.sub_zero, equalValue_int_eq, equalValue_oct_eq, int_beq_eq_decide, ge_iff_le, decide_eq_true_eq, decide_eq_false_iff_not, eq_self, Nat.reduceEqDiff, ↓reduceIte{eqs_s}{_sv_bv_suf}{", " + val_eq_rws if val_eq_rws else ""}]); first | rfl | omega | (repeat (first | rfl | omega | (split <;> omega))))) | assumption)')
+                        lines.append(f'{w_ind}  · (try (repeat\' (apply And.intro))); all_goals (try dsimp only); all_goals (first | rfl | ' + ' | '.join(rel_leaves) + f' | ((try simp only [equalValue_int_eq, equalValue_oct_eq, int_beq_eq_decide, ge_iff_le, decide_eq_true_eq, decide_eq_false_iff_not, eq_self, Nat.reduceEqDiff, Int.reduceEq, ↓reduceIte{eqs_s}{_sv_bv_suf}{", " + val_eq_rws if val_eq_rws else ""}]); (try simp only [fsaBitAndU32_255_trunc_eq_byteAt3, fsaBitAndU32_255_shr8_trunc_eq_byteAt2, fsaBitAndU32_255_shr16_trunc_eq_byteAt1, fsaBitAndU32_255_shr24_trunc_eq_byteAt0]); (try simp only [List.flatten_cons, List.flatten_nil, List.cons_append, List.nil_append, List.append_nil, List.append_assoc, eq_self, Nat.reduceEqDiff, Int.reduceEq, ↓reduceIte]); first | rfl | omega | ((try simp only [ValueOps.pack8, ValueOps.pack16, ValueOps.pack32, fsaPack8_len, fsaPack16_len, fsaPack32_len, byteAt_pack8_0, byteAt_pack16_0, byteAt_pack16_1, byteAt_pack32_0, byteAt_pack32_1, byteAt_pack32_2, byteAt_pack32_3, List.flatten_cons, List.flatten_nil, List.length_append, List.length_cons, List.length_nil, apply_ite List.length, {byte_slice_len_rws + ', ' if byte_slice_len_rws else ''}fsaSliceSub_len_le_count, byteSlice, List.length_take, List.length_drop, {to_nat_lit_rws}, Nat.sub_zero, equalValue_int_eq, equalValue_oct_eq, int_beq_eq_decide, ge_iff_le, decide_eq_true_eq, decide_eq_false_iff_not, eq_self, Nat.reduceEqDiff, ↓reduceIte{eqs_s}{_sv_bv_suf}{", " + val_eq_rws if val_eq_rws else ""}]); first | rfl | omega | (repeat (first | rfl | omega | (split <;> omega))))) | assumption)')
                         # Close emitsMatchIR
                         _max_ef = max((len(mv.get('fields', {})) for mv in model.get('messages', {}).values()), default=1)
                         _ef_disj = ' ∨ '.join(f'idx = {k}' for k in range(_max_ef))
@@ -7324,7 +8247,7 @@ def _render_timed_lean_proof_file(
                         lines.append(f'{w_ind}  try simp only [{_base_env_rw}, {r_ir_simp}List.nil_append, List.append_nil, List.cons_append, List.map_cons, List.map_nil, List.flatten_cons, List.flatten_nil, List.append_assoc, TypedIR.eval, TypedIR.getValue, Value, List.drop_zero, Int.reduceAdd, Int.reduceSub, Nat.reduceEqDiff{eqs_s}]')
                         lines.append(f'{w_ind}  try simp only [hargs]')
                         lines.append(f'{w_ind}  try simp only [fsaBitAndU32_255_trunc_eq_byteAt3, fsaBitAndU32_255_shr8_trunc_eq_byteAt2, fsaBitAndU32_255_shr16_trunc_eq_byteAt1, fsaBitAndU32_255_shr24_trunc_eq_byteAt0]')
-                        lines.append(f'{w_ind}  repeat\' (first | exact emitsMatchIR_nil | (apply emitsMatchIR_cons; focus (refine ⟨rfl, rfl, fun idx hidx => ?_⟩; dsimp only at hidx ⊢; simp only [List.length_cons, List.length_nil] at hidx; have _h_ef : {_ef_disj} := (by omega); (rcases _h_ef with {_ef_rcases}); all_goals (first | omega | (simp only [{_base_env_rw}, {r_ir_simp}TypedIR.eval, TypedIR.getValue, Value, equalValue_int_eq, equalValue_oct_eq, List.getElem?_cons_zero, List.getElem?_cons_succ, List.map_cons, List.map_nil, fieldMatchesIR, byteSlice, ValueOps.pack8, ValueOps.pack16, ValueOps.pack32, ValueOps.byteMod, List.flatten_cons, List.flatten_nil, List.cons_append, List.nil_append, List.append_nil, List.append_assoc, List.replicate, List.drop_zero, List.take_take, Nat.min_self, List.length_take, List.length_drop, Fin.ofNat, {to_nat_lit_rws}, Int.ofNat_one, Int.ofNat_eq_natCast, Int.natCast_add, Int.add_assoc, Int.reduceAdd, Int.reduceSub, Int.reduceDiv, Int.reduceMod, Int.reduceToNat, Int.ediv_one, Nat.add_assoc, Nat.reduceAdd, Nat.reduceMod, Nat.reducePow, Nat.reduceEqDiff, beq_iff_eq, ge_iff_le, ↓reduceIte, decide_eq_true_eq, decide_eq_false_iff_not, Decidable.not_not, Int.not_le, Int.not_lt, Bool.not_eq_true\', Bool.not_eq_false{val_eq_suffix}{_sv_bv_suf}{eqs_s}]; (try simp only [{r_ir_simp}TypedIR.eval, TypedIR.getValue, Value, equalValue_int_eq, equalValue_oct_eq, ValueOps.pack8, ValueOps.pack16, ValueOps.pack32, ValueOps.byteMod, List.flatten_cons, List.flatten_nil, List.cons_append, List.nil_append, List.append_nil, List.append_assoc, List.replicate, List.drop_zero, List.take_take, Nat.min_self, List.length_take, List.length_drop, Fin.ofNat, {to_nat_lit_rws}, Int.ofNat_one, Int.ofNat_eq_natCast, Int.natCast_add, Int.add_assoc, Int.reduceAdd, Int.reduceSub, Int.reduceDiv, Int.reduceMod, Int.reduceToNat, Int.ediv_one, Nat.add_assoc, Nat.reduceAdd, Nat.reduceMod, Nat.reducePow, Nat.reduceEqDiff, beq_iff_eq, ge_iff_le, decide_eq_true_eq, decide_eq_false_iff_not, ↓reduceIte{_sv_bv_suf}]); (try simp only [hargs]); (try simp only [fsaBitAndU32_255_trunc_eq_byteAt3, fsaBitAndU32_255_shr8_trunc_eq_byteAt2, fsaBitAndU32_255_shr16_trunc_eq_byteAt1, fsaBitAndU32_255_shr24_trunc_eq_byteAt0, byteAt_pack8_0, byteAt_pack16_0, byteAt_pack16_1, byteAt_pack32_0, byteAt_pack32_1, byteAt_pack32_2, byteAt_pack32_3]); (try (first | rfl | exact decide_eq_true (by omega) | exact decide_eq_true_iff.symm | omega | (repeat (any_goals (first | rfl | omega | apply Iff.rfl | exact decide_eq_true_iff.symm | apply And.intro | apply fin256_ofNat_congr | apply fin256_mk_congr | apply nat_mod_congr | apply nat_toNat_congr | apply int_mod_congr | apply int_div_congr | apply ite_eq_int_congr | apply int_beq_congr | apply checksum_eq_zero_iff | apply checksum_eq_of_eq | apply list_append_congr | apply list_cons_congr | apply ite_bytes_congr | (constructor <;> (intro _h; first | (have := of_decide_eq_false _h; omega) | (have := of_decide_eq_true _h; omega) | (apply decide_eq_false; omega) | (apply decide_eq_true; omega) | omega)) | (simp only [List.append_cancel_left_eq, List.cons.injEq, List.length_cons, List.length_nil, List.length_take, List.length_drop, List.length_append, Nat.add_assoc, Nat.reduceAdd, Int.add_assoc, Int.reduceAdd, Int.ofNat_eq_natCast, Int.natCast_add, beq_iff_eq, ge_iff_le, decide_eq_true_eq, decide_eq_false_iff_not, eq_self, true_and, and_true])))) | (simp [fieldMatchesIR, byteSlice, ValueOps.pack8, ValueOps.pack16, ValueOps.pack32, ValueOps.byteMod, Fin.ofNat, Int.ofNat_one, Int.ofNat_eq_natCast, Int.natCast_add, beq_iff_eq, ge_iff_le, decide_eq_true_eq, decide_eq_false_iff_not, List.flatten_cons, List.flatten_nil, List.cons_append, List.nil_append, List.append_nil, List.append_assoc, List.replicate, List.drop_zero, List.take_take, Nat.min_self, List.length_take, List.length_drop, Int.add_assoc, Int.reduceAdd, Int.reduceSub, Int.reduceDiv, Int.reduceMod, Int.reduceToNat, Int.ediv_one, Nat.add_assoc, Nat.reduceAdd, Nat.reduceMod, Nat.reducePow]; try (first | rfl | grind)))))))))')
+                        lines.append(f'{w_ind}  repeat\' (first | exact emitsMatchIR_nil | (apply emitsMatchIR_cons; focus (refine ⟨rfl, rfl, fun idx hidx => ?_⟩; dsimp only at hidx ⊢; simp only [List.length_cons, List.length_nil] at hidx; have _h_ef : {_ef_disj} := (by omega); (rcases _h_ef with {_ef_rcases}); all_goals (first | omega | (simp only [{_base_env_rw}, {r_ir_simp}TypedIR.eval, TypedIR.getValue, Value, equalValue_int_eq, equalValue_oct_eq, List.getElem?_cons_zero, List.getElem?_cons_succ, List.map_cons, List.map_nil, fieldMatchesIR, byteSlice, ValueOps.pack8, ValueOps.pack16, ValueOps.pack32, ValueOps.byteMod, List.flatten_cons, List.flatten_nil, List.cons_append, List.nil_append, List.append_nil, List.append_assoc, List.replicate, List.drop_zero, List.take_take, Nat.min_self, List.length_take, List.length_drop, Fin.ofNat, {to_nat_lit_rws}, Int.ofNat_one, Int.ofNat_eq_natCast, Int.natCast_add, Int.add_assoc, Int.reduceAdd, Int.reduceSub, Int.reduceDiv, Int.reduceMod, Int.reduceToNat, Int.ediv_one, Nat.add_assoc, Nat.reduceAdd, Nat.reduceMod, Nat.reducePow, Nat.reduceEqDiff, beq_iff_eq, ge_iff_le, ↓reduceIte, decide_eq_true_eq, decide_eq_false_iff_not, Decidable.not_not, Int.not_le, Int.not_lt, Bool.not_eq_true\', Bool.not_eq_false{val_eq_suffix}{_sv_bv_suf}{eqs_s}]; (try simp only [{r_ir_simp}TypedIR.eval, TypedIR.getValue, Value, equalValue_int_eq, equalValue_oct_eq, ValueOps.pack8, ValueOps.pack16, ValueOps.pack32, ValueOps.byteMod, List.flatten_cons, List.flatten_nil, List.cons_append, List.nil_append, List.append_nil, List.append_assoc, List.replicate, List.drop_zero, List.take_take, Nat.min_self, List.length_take, List.length_drop, Fin.ofNat, {to_nat_lit_rws}, Int.ofNat_one, Int.ofNat_eq_natCast, Int.natCast_add, Int.add_assoc, Int.reduceAdd, Int.reduceSub, Int.reduceDiv, Int.reduceMod, Int.reduceToNat, Int.ediv_one, Nat.add_assoc, Nat.reduceAdd, Nat.reduceMod, Nat.reducePow, Nat.reduceEqDiff, beq_iff_eq, ge_iff_le, decide_eq_true_eq, decide_eq_false_iff_not, ↓reduceIte{_sv_bv_suf}]); (try simp only [hargs]); (try simp only [fsaBitAndU32_255_trunc_eq_byteAt3, fsaBitAndU32_255_shr8_trunc_eq_byteAt2, fsaBitAndU32_255_shr16_trunc_eq_byteAt1, fsaBitAndU32_255_shr24_trunc_eq_byteAt0, byteAt_pack8_0, byteAt_pack16_0, byteAt_pack16_1, byteAt_pack32_0, byteAt_pack32_1, byteAt_pack32_2, byteAt_pack32_3, fsaTruncU_seq32]); (try simp only [fsaTruncU_seq32, Int.ofNat_eq_natCast]); (try (first | rfl | exact fsaTruncU_seq32 _ | exact decide_eq_true (by omega) | exact decide_eq_true_iff.symm | omega | (repeat (any_goals (first | rfl | omega | apply Iff.rfl | exact decide_eq_true_iff.symm | apply And.intro | apply fin256_ofNat_congr | apply fin256_mk_congr | apply nat_mod_congr | apply nat_toNat_congr | apply int_mod_congr | apply int_div_congr | apply ite_eq_int_congr | apply int_beq_congr | apply checksum_eq_zero_iff | apply checksum_eq_of_eq | apply list_append_congr | apply list_cons_congr | apply ite_bytes_congr | (constructor <;> (intro _h; first | (have := of_decide_eq_false _h; omega) | (have := of_decide_eq_true _h; omega) | (apply decide_eq_false; omega) | (apply decide_eq_true; omega) | omega)) | (simp only [List.append_cancel_left_eq, List.cons.injEq, List.length_cons, List.length_nil, List.length_take, List.length_drop, List.length_append, Nat.add_assoc, Nat.reduceAdd, Int.add_assoc, Int.reduceAdd, Int.ofNat_eq_natCast, Int.natCast_add, beq_iff_eq, ge_iff_le, decide_eq_true_eq, decide_eq_false_iff_not, eq_self, true_and, and_true])))) | (simp [fieldMatchesIR, byteSlice, ValueOps.pack8, ValueOps.pack16, ValueOps.pack32, ValueOps.byteMod, Fin.ofNat, Int.ofNat_one, Int.ofNat_eq_natCast, Int.natCast_add, beq_iff_eq, ge_iff_le, decide_eq_true_eq, decide_eq_false_iff_not, List.flatten_cons, List.flatten_nil, List.cons_append, List.nil_append, List.append_nil, List.append_assoc, List.replicate, List.drop_zero, List.take_take, Nat.min_self, List.length_take, List.length_drop, Int.add_assoc, Int.reduceAdd, Int.reduceSub, Int.reduceDiv, Int.reduceMod, Int.reduceToNat, Int.ediv_one, Nat.add_assoc, Nat.reduceAdd, Nat.reduceMod, Nat.reducePow]; try (first | rfl | grind)))))))))')
                         return
 
                     def _emit_rng_hyp(vname: str, hname: str, expr: dict[str, Any], ind: str, venv_in: dict[str, tuple[str, Any]] | None = None) -> None:
@@ -8501,9 +9424,12 @@ def _shard_timed_proof(proof_src: str, chunk_size: int = 8) -> tuple[str, list[t
     cur_lines_cnt = 0
     _max_rules_per_shard = min(chunk_size, 6)
     _max_lines_per_shard = 1500
+    _max_bytes_per_shard = 800000
+    cur_bytes_cnt = 0
     for rtxt in rule_chunks:
         r_lc = rtxt.count('\n') + 1
-        if cur_group and (len(cur_group) >= _max_rules_per_shard or cur_lines_cnt + r_lc > _max_lines_per_shard):
+        r_bc = len(rtxt)
+        if cur_group and (len(cur_group) >= _max_rules_per_shard or cur_lines_cnt + r_lc > _max_lines_per_shard or cur_bytes_cnt + r_bc > _max_bytes_per_shard):
             sname = f'TVShard_{len(shards)}'
             ssrc = '\n'.join([
                 'import TVShared',
@@ -8519,8 +9445,10 @@ def _shard_timed_proof(proof_src: str, chunk_size: int = 8) -> tuple[str, list[t
             shards.append((sname, ssrc))
             cur_group = []
             cur_lines_cnt = 0
+            cur_bytes_cnt = 0
         cur_group.append(rtxt)
         cur_lines_cnt += r_lc
+        cur_bytes_cnt += r_bc
     if cur_group:
         sname = f'TVShard_{len(shards)}'
         ssrc = '\n'.join([
@@ -8590,7 +9518,7 @@ def run_ext_timed_tv_check(
             defines=defs,
             clang=clang_bin,
         )
-        if not parsed_by_mode[mode]['is_ext_timed_subset']:
+        if not (parsed_by_mode[mode]['is_ext_timed_subset'] or parsed_by_mode[mode]['is_ext_bytes_subset']):
             raise TVCheckError(f'{c_source.name} is outside ext_timed TV subset')
 
     ref_mode = modes[0]
@@ -8729,7 +9657,7 @@ def run_ext_timed_tv_check(
         'modes': modes,
         'rules_total': len(model.get('transitions', [])),
         'rules_proved': len(model.get('transitions', [])),
-        'timers_total': parsed_by_mode[ref_mode]['parsed_bodies']['timer_info']['num_timers'],
+        'timers_total': (parsed_by_mode[ref_mode]['parsed_bodies'].get('timer_info') or {}).get('num_timers', 0),
         'timer_info': parsed_by_mode[ref_mode]['parsed_bodies']['timer_info'],
         'commit_before_emit_verified': bool(parsed_by_mode[ref_mode]['parsed_bodies']['run_action']['commit_before_emit']),
         'guard_overflow_possible': report_guards_ov,
