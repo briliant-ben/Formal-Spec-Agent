@@ -1791,6 +1791,33 @@ def run_tv_check(
             base_oleans_dir=base_oleans_dir,
         )
     if not model.get('timers') and (model.get('messages') or any(v.get('type') == 'bytes' for v in model.get('variables', {}).values())):
+        has_seq32 = any(v.get('type') == 'seq32' for v in model.get('variables', {}).values()) or any(
+            ft == 'seq32'
+            for ev in model.get('events', {}).values()
+            for ft in ev.get('fields', {}).values()
+        )
+        c_src_txt = c_p.read_text(encoding='utf-8', errors='replace')
+        needs_ext_timed = has_seq32 or bool(re.search(
+            r'\bfsa_rt_(?:add|sub|mul)_cert\b|\bfsa_seq_|\bfsa_rt_(?:u32be|bvar_append)\b|\bfsa_zero_svars\b|\bfsa_min\b',
+            c_src_txt,
+        ))
+        if needs_ext_timed:
+            from .tv_ext_timed_check import run_ext_timed_tv_check
+            return run_ext_timed_tv_check(
+                model_path=model_p,
+                model=model,
+                c_source=c_p,
+                include_dirs=include_dirs,
+                config_mode=config_mode,
+                lean_bin=lean_bin,
+                out_dir=out_dir,
+                clang_bin=clang_bin,
+                bounds_cert_path=bounds_cert_path,
+                formal_framework_path=formal_framework_path,
+                module_id=module_id,
+                extra_defines=extra_defines,
+                base_oleans_dir=base_oleans_dir,
+            )
         from .tv_ext_check import run_ext_bytes_tv_check
         return run_ext_bytes_tv_check(
             model_path=model_p,
